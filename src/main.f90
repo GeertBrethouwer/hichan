@@ -237,6 +237,7 @@ contains
                                                          '  dt = ',dtcur,'  dpdx = ',dpdx_applied,'  div = ',divm
     if(visc_theta > 0._rp .and. ns_method /= 'vv') write(*,'(a,i3,a,es9.2)',advance='no') '  impl. it. ',impl_nit,' dv ',impl_res
     write(*,*)
+    flush(6)
   end subroutine log_line_stdout
   !
   subroutine output_fields

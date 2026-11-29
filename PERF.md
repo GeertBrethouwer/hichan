@@ -125,9 +125,21 @@ take 8 bytes more per grid point, for all orders (`nbw` = 5).
     2.2 s); NCCL also uses some of the GPU. Expect 5–15 %, more together with `transpose_prec = 'single'` (which
     halves the 2.2 s). With `timing = .true.` the nonlinear transforms are timed as a whole (`FFTs incl.
     transposes`); the `transposes` line no longer contains them, since they overlap with other work.
-  - Test: `examples/arrhenius_overlap_test.sh` runs a production case four times from its restart file (as is,
-    `tr_overlap`, `transpose_prec = 'single'`, both), checks that the overlap gives identical results and prints
-    the time per step.
+  - Own cuDecomp handle (`tr_overlap_handle = .true.`, default): the overlapped transposes use a second cuDecomp
+    handle with the same grid B (process grid and backend as autotuned for the first), so they have their own
+    NCCL communicator and cuDecomp's internal streams and events are not shared with queue 1. With one handle
+    for everything (`tr_overlap_handle = .false.`) the first GPU test (job 5871841, 12 GPUs) hung right after
+    the initialisation. Costs one more NCCL communicator (some 100 MB per GPU).
+  - Diagnostics: `tr_overlap_serial = .true.` runs the same code (queues, buffers, cuDecomp calls), but every
+    transpose is waited for at once, so nothing overlaps; `tr_debug = 1` makes rank 0 print each pipeline call
+    (start, finish, launch, sync, compute_dt) of the first steps at once, `tr_debug = 2` also waits for the GPU
+    after each call, so the last line shows where a run hangs. HiCHAN's standard output is flushed after the
+    set-up and every log line.
+  - Test: `examples/arrhenius_overlap_test.sh` runs a production case six times from its restart file (as is;
+    `tr_overlap` with `tr_overlap_serial` and `tr_debug = 2`; `tr_overlap`; `tr_overlap` with one handle;
+    `transpose_prec = 'single'`; `tr_overlap` with single), each with its own time limit (`TLIM`), checks that
+    the overlap gives identical results and prints the time per step, and for a run that did not finish the
+    last pipeline call.
 - **Slab decompositions** (one of `p1`, `p2` equal to 1) halve the communication: one of the two transposes of
   every FFT becomes a local copy. That copy is done without MPI by cuDecomp and diezDecomp, and through
   MPI_Alltoallv on a one-rank communicator by `'mpi'`.

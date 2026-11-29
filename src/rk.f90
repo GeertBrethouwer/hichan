@@ -14,7 +14,7 @@ module mod_rk
   use mod_param
   use mod_decomp , only: nkx,nkz,nzA,nyA,yA_lo,zA_lo
   use mod_fields
-  use mod_fft    , only: fwd_fft,bwd_fft,bwd_start,bwd_finish,fwd_launch,pipe_sync
+  use mod_fft    , only: fwd_fft,bwd_fft,bwd_start,bwd_finish,fwd_launch,pipe_sync,trace
   use mod_timer  , only: tic,toc,tm_nl,tm_dt,tm_vsolve,tm_ssolve,tm_fft
   use mod_ysolve , only: deriv1,deriv1m,add_lap,pressure_step,scalar_solve,cfr_correct,kxv,kzv,mean_owner,i00,j00, &
                          set_implicit_guess,pressure_step_implicit,cfr_correct_implicit,mean_gradient_max, &
@@ -325,6 +325,7 @@ contains
     real(rp), intent(out) :: dtnew
     integer :: n,i,j,k,id1,id2,id3
     real(rp) :: qc,qu
+    call trace('nl_pipe   ',0,1,.false.)
     call tic(tm_fft)
     ! velocities
     call bwd_start(u,id1)
@@ -335,7 +336,9 @@ contains
     call bwd_finish(id3,wp)
     dtnew = dt
     if(is_first .and. .not.fixed_dt) then
+      call trace('compute_dt',0,1,.false.)
       call tic(tm_dt); dtnew = compute_dt(); call toc(tm_dt)
+      call trace('compute_dt',0,1,.true.)
     end if
     ! scalars: -u.grad(s) + sources
     do n=1,nscal

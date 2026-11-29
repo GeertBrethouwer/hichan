@@ -29,8 +29,8 @@
 module mod_decomp
   use mpi
   use mod_types
-  use mod_param, only: nxh,mx,mz,nz,ny,pdims,abort_run,transpose_lib,transpose_prec,tr_overlap, &
-                       cudecomp_t_backend,cudecomp_enable_nccl,cudecomp_enable_nvshmem
+  use mod_param, only: nxh,mx,mz,nz,ny,pdims,abort_run,transpose_lib,transpose_prec,tr_overlap,tr_overlap_handle, &
+                       tr_overlap_serial,cudecomp_t_backend,cudecomp_enable_nccl,cudecomp_enable_nvshmem
 #if defined(_OPENACC)
   use openacc
 #endif
@@ -54,12 +54,17 @@ module mod_decomp
   ! tr_ovl: the grid-B (y <-> z) transposes can run on their own queues (tr_overlap, cuDecomp, p1 = 1): they use
   ! their own workspace, so that they can run at the same time as the (local) grid-A transposes of queue 1
   logical, public :: tr_ovl = .false.
+  logical :: own_h = .false.                    ! tr_ovl with its own cuDecomp handle (tr_overlap_handle)
 #if defined(_OPENACC)
   integer(acc_handle_kind), public :: istream
 #endif
 #if defined(_USE_CUDECOMP)
   type(cudecompHandle)   :: ch
   type(cudecompGridDesc) :: gd_a,gd_b
+  ! tr_ovl: the handle and grid-B descriptor of the overlapped transposes: with tr_overlap_handle their own (own
+  ! NCCL communicator and internal streams, so that nothing of cuDecomp is shared with queue 1), else ch, gd_b
+  type(cudecompHandle)   :: chb
+  type(cudecompGridDesc) :: gdo
   complex(rp), pointer, contiguous :: work(:)
   complex(rp), pointer, contiguous, device :: work_d(:)
   complex(sp), pointer, contiguous :: work4(:)              ! single-precision transposes:
@@ -150,7 +155,9 @@ contains
                                                  tlib == TL_CUDECOMP))//', '//trim(transpose_prec)//' precision'
       write(*,'(a,i0,a,i0)') ' process grid p1 x p2 = ',p1,' x ',p2
       if(tr_ovl) then
-        write(*,'(a)') ' transposes overlapped with the FFTs and products (tr_overlap; own queues and workspace)'
+        write(*,'(a,a)') ' transposes overlapped with the FFTs and products (tr_overlap; own queues and workspace', &
+                         trim(merge(', own cuDecomp handle)',')                     ',own_h))
+        if(tr_overlap_serial) write(*,'(a)') ' TEST: tr_overlap_serial: every transpose is waited for at once (no overlap)'
       else if(tr_overlap .and. tlib == TL_CUDECOMP) then
         write(*,'(a)') ' NOTE: tr_overlap needs p1 = 1 (slabs in y, pdims = 1, P): the transposes are not overlapped'
       else if(tr_overlap) then
@@ -376,8 +383,8 @@ contains
     implicit none
     type(cudecompGridDescConfig) :: conf
     type(cudecompGridDescAutotuneOptions) :: atune
-    type(cudecompPencilInfo) :: pxa,pya,pyb,pzb
-    integer :: istat
+    type(cudecompPencilInfo) :: pxa,pya,pyb,pzb,pyo,pzo
+    integer :: istat,bk_b
     integer(i8) :: wsa,wsb,wsize,n
     istat = cudecompInit(ch,MPI_COMM_WORLD)
     if(istat /= CUDECOMP_RESULT_SUCCESS) call abort_run('cudecompInit failed (NCCL/NVSHMEM initialisation). '// &
@@ -402,6 +409,7 @@ contains
     istat = cudecompGridDescCreate(ch,gd_b,conf,atune)
     if(istat /= CUDECOMP_RESULT_SUCCESS) call abort_run('cudecompGridDescCreate failed (grid B)')
     p1 = conf%pdims(1); p2 = conf%pdims(2)
+    bk_b = conf%transpose_comm_backend
     if(myid == 0) write(*,'(a,a)') ' cuDecomp transpose backend (grid B): ', &
                   cudecompTransposeCommBackendToString(conf%transpose_comm_backend)
     !
@@ -460,9 +468,34 @@ contains
     ! never use the network at the same time as the grid-B transposes
     tr_ovl = tr_overlap .and. p1 == 1
     if(tr_ovl) then
+      own_h = tr_overlap_handle
+      if(own_h) then
+        ! the same grid B (process grid and backend as chosen above, no autotuning) in a second handle
+        istat = cudecompInit(chb,MPI_COMM_WORLD)
+        if(istat /= CUDECOMP_RESULT_SUCCESS) call abort_run('cudecompInit failed (handle of tr_overlap)')
+        istat = cudecompGridDescConfigSetDefaults(conf)
+        conf%gdims(:) = [nxh,nz,ny]
+        conf%pdims(:) = [p1,p2]
+        conf%transpose_axis_contiguous(:) = [.true.,.true.,.false.]
+        conf%transpose_comm_backend = bk_b
+        istat = cudecompGridDescAutotuneOptionsSetDefaults(atune)
+        atune%dtype = CUDECOMP_DOUBLE_COMPLEX
+        if(tr_single) atune%dtype = CUDECOMP_FLOAT_COMPLEX
+        atune%grid_mode = CUDECOMP_AUTOTUNE_GRID_TRANSPOSE
+        atune%autotune_transpose_backend = .false.
+        istat = cudecompGridDescCreate(chb,gdo,conf,atune)
+        if(istat /= CUDECOMP_RESULT_SUCCESS) call abort_run('cudecompGridDescCreate failed (grid B of tr_overlap)')
+        istat = cudecompGetPencilInfo(chb,gdo,pyo,2)
+        istat = cudecompGetPencilInfo(chb,gdo,pzo,3)
+        if(any(pyo%lo(:) /= pyb%lo(:)) .or. any(pyo%shape(:) /= pyb%shape(:)) .or. any(pzo%lo(:) /= pzb%lo(:)) &
+           .or. any(pzo%shape(:) /= pzb%shape(:))) call abort_run('inconsistent cuDecomp pencils (tr_overlap handle)')
+        istat = cudecompGetTransposeWorkspaceSize(chb,gdo,wsb)
+      else
+        chb = ch; gdo = gd_b
+      end if
       if(tr_single) then
         allocate(work4_b(wsb))
-        istat = cudecompMalloc(ch,gd_b,work4_b_d,wsb)
+        istat = cudecompMalloc(chb,gdo,work4_b_d,wsb)
         call acc_map_data(work4_b,work4_b_d,wsb*8_i8)
         n = max(int(nz,i8)*nyA*nkx,int(nkx,i8)*nkz*ny)
         allocate(cw4a_b(n),cw4b_b(n))
@@ -470,7 +503,7 @@ contains
         tr_work_bytes = tr_work_bytes + 8_i8*wsb + 16_i8*n
       else
         allocate(work_b(wsb))
-        istat = cudecompMalloc(ch,gd_b,work_b_d,wsb)
+        istat = cudecompMalloc(chb,gdo,work_b_d,wsb)
         call acc_map_data(work_b,work_b_d,wsb*16_i8)
         tr_work_bytes = tr_work_bytes + 16_i8*wsb
       end if
@@ -493,10 +526,14 @@ contains
       if(tr_ovl) then
         if(tr_single) then
           call acc_unmap_data(work4_b)
-          istat = cudecompFree(ch,gd_b,work4_b_d)
+          istat = cudecompFree(chb,gdo,work4_b_d)
         else
           call acc_unmap_data(work_b)
-          istat = cudecompFree(ch,gd_b,work_b_d)
+          istat = cudecompFree(chb,gdo,work_b_d)
+        end if
+        if(own_h) then
+          istat = cudecompGridDescDestroy(chb,gdo)
+          istat = cudecompFinalize(chb)
         end if
       end if
       istat = cudecompGridDescDestroy(ch,gd_a)
@@ -753,13 +790,13 @@ contains
         if(tr_single) then
           call to_sp(size(yb),yb,cw4a_b,q)
           !$acc host_data use_device(cw4a_b,cw4b_b,work4_b)
-          istat = cudecompTransposeYToZ(ch,gd_b,cw4a_b,cw4b_b,work4_b,CUDECOMP_FLOAT_COMPLEX,stream=qs)
+          istat = cudecompTransposeYToZ(chb,gdo,cw4a_b,cw4b_b,work4_b,CUDECOMP_FLOAT_COMPLEX,stream=qs)
           !$acc end host_data
           call cud_check(istat,'YToZ')
           call to_dp(size(zb),cw4b_b,zb,q)
         else
           !$acc host_data use_device(yb,zb,work_b)
-          istat = cudecompTransposeYToZ(ch,gd_b,yb,zb,work_b,CUDECOMP_DOUBLE_COMPLEX,stream=qs)
+          istat = cudecompTransposeYToZ(chb,gdo,yb,zb,work_b,CUDECOMP_DOUBLE_COMPLEX,stream=qs)
           !$acc end host_data
           call cud_check(istat,'YToZ')
         end if
@@ -882,13 +919,13 @@ contains
         if(tr_single) then
           call to_sp(size(zb),zb,cw4a_b,q)
           !$acc host_data use_device(cw4a_b,cw4b_b,work4_b)
-          istat = cudecompTransposeZToY(ch,gd_b,cw4a_b,cw4b_b,work4_b,CUDECOMP_FLOAT_COMPLEX,stream=qs)
+          istat = cudecompTransposeZToY(chb,gdo,cw4a_b,cw4b_b,work4_b,CUDECOMP_FLOAT_COMPLEX,stream=qs)
           !$acc end host_data
           call cud_check(istat,'ZToY')
           call to_dp(size(yb),cw4b_b,yb,q)
         else
           !$acc host_data use_device(yb,zb,work_b)
-          istat = cudecompTransposeZToY(ch,gd_b,zb,yb,work_b,CUDECOMP_DOUBLE_COMPLEX,stream=qs)
+          istat = cudecompTransposeZToY(chb,gdo,zb,yb,work_b,CUDECOMP_DOUBLE_COMPLEX,stream=qs)
           !$acc end host_data
           call cud_check(istat,'ZToY')
         end if

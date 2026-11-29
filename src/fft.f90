@@ -11,7 +11,7 @@
 module mod_fft
   use, intrinsic :: iso_c_binding
   use mod_types
-  use mod_param , only: nxh,nz,ny,mx,mz,abort_run,fft_2d,tr_overlap
+  use mod_param , only: nxh,nz,ny,mx,mz,abort_run,fft_2d,tr_overlap,tr_overlap_serial,tr_debug
   use mod_decomp, only: nzA,nyA,nkx,nkz,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb,p1,myid
   use mod_timer , only: tic,toc,tm_fft,tm_tr
 #if defined(_OPENACC)
@@ -24,7 +24,7 @@ module mod_fft
 #endif
   private
   public :: init_fft,fwd_fft,bwd_fft,end_fft,fft_buffer_bytes
-  public :: bwd_start,bwd_finish,fwd_launch,pipe_sync
+  public :: bwd_start,bwd_finish,fwd_launch,pipe_sync,trace
   !
   ! work buffers, shared by stages that are never active at the same time:
   !   bufp: cxw(mx/2+1,nzA,nyA) (x-FFT, spectral side)  and  yaw(mz,nyA,nkx) (z-FFT)
@@ -47,6 +47,8 @@ module mod_fft
   !
   complex(rp), allocatable :: bufa2(:)
   integer :: kpipe = 0
+  integer :: ndbg = 0                    ! tr_debug: pipeline calls traced so far (the first ndbg_max)
+  integer, parameter :: ndbg_max = 400
 #if defined(_OPENACC)
   integer :: plan_xf,plan_xb,plan_z
 #else
@@ -223,6 +225,7 @@ contains
     kpipe = kpipe+1
     id = kpipe
     q = 2+mod(id,2); qo = 5-q
+    call trace('bwd_start ',id,q,.false.)
     !$acc wait(1) async(q)
     !$acc wait(qo) async(q)
     if(mod(id,2) == 0) then
@@ -230,6 +233,10 @@ contains
     else
       call tr_zb2yb(fh,bufa2,q)
     end if
+    if(tr_overlap_serial) then
+      !$acc wait(q) async(1)
+    end if
+    call trace('bwd_start ',id,q,.true.)
   end subroutine bwd_start
   !
   subroutine bwd_finish(id,phys)
@@ -239,12 +246,14 @@ contains
     real(rp), intent(out) :: phys(mx,nzA,nyA)
     integer :: q
     q = 2+mod(id,2)
+    call trace('bwd_finish',id,q,.false.)
     !$acc wait(q) async(1)
     if(mod(id,2) == 0) then
       call bwd_local(bufa ,1)
     else
       call bwd_local(bufa2,2)
     end if
+    call trace('bwd_finish',id,q,.true.)
   contains
     subroutine bwd_local(ba,slot)
       complex(rp), intent(inout) :: ba(*)
@@ -270,12 +279,17 @@ contains
     kpipe = kpipe+1
     id = kpipe
     q = 2+mod(id,2); qo = 5-q
+    call trace('fwd_launch',id,q,.false.)
     !$acc wait(q) async(1)
     if(mod(id,2) == 0) then
       call fwd_local(bufa ,1)
     else
       call fwd_local(bufa2,2)
     end if
+    if(tr_overlap_serial) then
+      !$acc wait(q) async(1)
+    end if
+    call trace('fwd_launch',id,q,.true.)
   contains
     subroutine fwd_local(ba,slot)
       complex(rp), intent(inout) :: ba(*)
@@ -297,9 +311,31 @@ contains
   subroutine pipe_sync
     ! queue 1 waits for all transposes of the pipeline; the cuFFT work area back to bufa (fwd_fft, bwd_fft)
     implicit none
+    call trace('pipe_sync ',kpipe,1,.false.)
     !$acc wait(2,3) async(1)
     call work_area(1)
+    call trace('pipe_sync ',kpipe,1,.true.)
   end subroutine pipe_sync
+  !
+  subroutine trace(what,id,q,done)
+    ! tr_debug: rank 0 prints the pipeline calls (the first ndbg_max), at once (flush); tr_debug = 2: all ranks
+    ! first wait for the GPU (all queues), so that a hang on the GPU shows as a missing 'done' line
+    implicit none
+    character(len=*), intent(in) :: what
+    integer, intent(in) :: id,q
+    logical, intent(in) :: done
+    integer(8) :: c,r
+    if(tr_debug <= 0 .or. ndbg >= ndbg_max) return
+    if(done) ndbg = ndbg+1
+    if(tr_debug >= 2 .and. done) then
+      !$acc wait
+    end if
+    if(myid /= 0) return
+    call system_clock(c,r)
+    write(*,'(a,f14.4,a,a,a,i6,a,i2,a)') ' tr_debug ',real(c,8)/real(r,8),'  ',what,'  id ',id,'  queue ',q, &
+                                        trim(merge('  done   ','  called ',done))
+    flush(6)
+  end subroutine trace
   !
   subroutine fwd_fft(phys,fh)
     !

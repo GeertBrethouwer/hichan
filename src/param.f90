@@ -107,10 +107,16 @@ module mod_param
   integer :: cudecomp_t_backend = 0        ! 0 -> autotune, otherwise CUDECOMP_TRANSPOSE_COMM_* value
   logical :: cudecomp_enable_nccl = .true., cudecomp_enable_nvshmem = .false.
   logical :: fft_2d = .false.              ! slabs in y (p1 = 1): one batched 2D FFT in x and z instead of two
+                                           ! 1D FFTs and the local transpose between them
   logical :: tr_overlap = .false.          ! overlap the network transposes with the FFTs and products of the
                                            ! nonlinear terms (cuDecomp, p1 = 1; nl_form = 'rotational' with
                                            ! scal_form = 'advective'); identical results
-                                           ! 1D FFTs and the local transpose between them
+  logical :: tr_overlap_handle = .true.    ! tr_overlap: the overlapped transposes with their own cuDecomp handle
+                                           ! (own NCCL communicator and internal streams)
+  logical :: tr_overlap_serial = .false.   ! tr_overlap test: the same code, but every transpose is waited for
+                                           ! at once (no overlap)
+  integer :: tr_debug = 0                  ! tr_overlap test: rank 0 prints every pipeline call of the first
+                                           ! steps (1); 2: and waits for the GPU after each call
   !
   ! derived quantities
   !
@@ -154,7 +160,7 @@ contains
     namelist /scalars/ nscal,pr,scal_theta,sbc_bot,sbc_top,sval_bot,sval_top,ssrc_const,ssrc_u,sinit,scal_form
     namelist /buoyancy/ gravity,ri
     namelist /parallel/ pdims,transpose_lib,transpose_prec,cudecomp_t_backend,cudecomp_enable_nccl,cudecomp_enable_nvshmem, &
-                        fft_2d,tr_overlap
+                        fft_2d,tr_overlap,tr_overlap_handle,tr_overlap_serial,tr_debug
     !
     ! the input file: the first command-line argument (e.g. hichan input_test.nml), else input.nml
     infile = 'input.nml'
@@ -286,6 +292,7 @@ contains
       if(timing) write(*,f1) 'timers (timing_report.txt etc.)',merge('on, GPU-synchronised','on                  ', &
                                                                      timing_sync)
       write(*,'(a)') ' ===================================================================================='
+      flush(6)
     end subroutine print_setup
   end subroutine read_input
   !
