@@ -116,7 +116,8 @@ module mod_param
   logical :: tr_overlap_serial = .false.   ! tr_overlap test: the same code, but every transpose is waited for
                                            ! at once (no overlap)
   integer :: tr_debug = 0                  ! tr_overlap test: rank 0 prints every pipeline call of the first
-                                           ! steps (1); 2: and waits for the GPU after each call
+                                           ! steps (1); 2: and waits for the GPU after each call;
+                                           ! 3: every rank prints (no waits)
   !
   ! derived quantities
   !

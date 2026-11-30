@@ -354,7 +354,8 @@ contains
   !
   subroutine trace(what,id,q,done)
     ! tr_debug: rank 0 prints the pipeline calls (the first ndbg_max), at once (flush); tr_debug = 2: all ranks
-    ! first wait for the GPU (all queues), so that a hang on the GPU shows as a missing 'done' line
+    ! first wait for the GPU (all queues), so that a hang on the GPU shows as a missing 'done' line; tr_debug = 3:
+    ! every rank prints (no waits), so that a hang shows where each rank is
     implicit none
     character(len=*), intent(in) :: what
     integer, intent(in) :: id,q
@@ -362,13 +363,13 @@ contains
     integer(8) :: c,r
     if(tr_debug <= 0 .or. ndbg >= ndbg_max) return
     if(done) ndbg = ndbg+1
-    if(tr_debug >= 2 .and. done) then
+    if(tr_debug == 2 .and. done) then
       !$acc wait
     end if
-    if(myid /= 0) return
+    if(myid /= 0 .and. tr_debug < 3) return
     call system_clock(c,r)
-    write(*,'(a,f14.4,a,a,a,i6,a,i2,a)') ' tr_debug ',real(c,8)/real(r,8),'  ',what,'  id ',id,'  queue ',q, &
-                                        trim(merge('  done   ','  called ',done))
+    write(*,'(a,i5,f14.4,a,a,a,i6,a,i2,a)') ' tr_debug rank',myid,real(c,8)/real(r,8),'  ',what,'  id ',id, &
+                                           '  queue ',q,trim(merge('  done   ','  called ',done))
     flush(6)
   end subroutine trace
   !
