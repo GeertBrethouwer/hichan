@@ -16,6 +16,7 @@ module mod_fft
   use mod_timer , only: tic,toc,tm_fft,tm_tr
 #if defined(_OPENACC)
   use cufft
+  use openacc
   use mod_decomp, only: istream
 #endif
   implicit none
@@ -24,7 +25,7 @@ module mod_fft
 #endif
   private
   public :: init_fft,fwd_fft,bwd_fft,end_fft,fft_buffer_bytes
-  public :: bwd_start,bwd_finish,fwd_launch,pipe_sync,trace
+  public :: bwd_start,bwd_finish,fwd_launch,pipe_sync,trace,host_wait
   !
   ! work buffers, shared by stages that are never active at the same time:
   !   bufp: cxw(mx/2+1,nzA,nyA) (x-FFT, spectral side)  and  yaw(mz,nyA,nkx) (z-FFT)
@@ -316,6 +317,40 @@ contains
     call work_area(1)
     call trace('pipe_sync ',kpipe,1,.true.)
   end subroutine pipe_sync
+  !
+  subroutine host_wait(q,what)
+    ! the host waits for queue q (as !$acc wait(q)); with tr_debug a watchdog: if the wait takes longer than
+    ! 30 s, every rank prints which of the queues 1, 2, 3 still have work (once), then keeps waiting
+    implicit none
+    integer, intent(in) :: q
+    character(len=*), intent(in) :: what
+#if defined(_OPENACC)
+    integer(8) :: c0,c,r
+    logical :: told
+    if(tr_debug <= 0) then
+      !$acc wait(q)
+      return
+    end if
+    call system_clock(c0,r)
+    told = .false.
+    do while(.not.acc_async_test(q))
+      call system_clock(c)
+      if(.not.told .and. real(c-c0,8) > 30._8*real(r,8)) then
+        write(*,'(a,i5,a,a,a,i2,a,3l2,a)') ' tr_debug watchdog: rank ',myid,' in ',what,': queue ',q, &
+              ' not done after 30 s; queues 1 2 3 done: ',acc_async_test(1),acc_async_test(2),acc_async_test(3), &
+              ' (T = done, F = still working)'
+        flush(6)
+        told = .true.
+      end if
+    end do
+    if(told) then
+      write(*,'(a,i5,a,a,a)') ' tr_debug watchdog: rank ',myid,' in ',what,': the queue finished after all'
+      flush(6)
+    end if
+#else
+    !$acc wait(q)
+#endif
+  end subroutine host_wait
   !
   subroutine trace(what,id,q,done)
     ! tr_debug: rank 0 prints the pipeline calls (the first ndbg_max), at once (flush); tr_debug = 2: all ranks

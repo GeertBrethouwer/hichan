@@ -8,7 +8,12 @@
 #   B: tr_overlap (the overlapped transposes with their own cuDecomp handle), with the trace (tr_debug = 1)
 #   H: tr_overlap with tr_overlap_handle = .false. (one cuDecomp handle for everything; this hung in job 5871841)
 #   C: transpose_prec = 'single'        D: tr_overlap and transpose_prec = 'single'
-# Checks: S, B and H must give a log.dat identical to A, and D identical to C (the overlap changes only when the
+#   L: as B, with NCCL_LAUNCH_ORDER_IMPLICIT=1 (NCCL runs its operations on the GPU in the order the host issued
+#      them, also across streams and communicators)
+#   F: fft_2d = .true. (no grid-A transposes: one 2D FFT in x and z)   G: fft_2d with tr_overlap (as B)
+# Job 5899456: S = A; B, H and D hung in the first compute_dt (after the three velocity transforms). B and L
+# have a watchdog there (tr_debug): after 30 s every rank prints which GPU queues still have work.
+# Checks: S, B, H and L must give a log.dat identical to A, D identical to C and G identical to F (the overlap changes only when the
 # work is done, not what is computed; a difference is a bug, e.g. a race between the queues). C differs from A by
 # the single-precision rounding of the transposed data (expect ~1e-7 relative). The summary gives the time per step.
 # Every run has its own time limit (TLIM minutes): a run that hangs is stopped and the next one starts; the summary
@@ -24,7 +29,7 @@
 # Usage (from any directory):
 #   sbatch -A <your-account> --export=ALL,RUN=/scratch/geert/hichan_run $HOME/hichan/examples/arrhenius_overlap_test.sh
 # Settings: RUN; INPUT (default input.nml in RUN); RESTART (default data/restart, relative to RUN); NSTEP (default
-# 100 steps per run); TLIM (default 15 minutes per run); RUNS (default "A S B H C D", e.g. RUNS="A B").
+# 100 steps per run); TLIM (default 15 minutes per run); RUNS (default "A B L F G", any of A S B H C D L F G).
 # Use the node count of the production run (here 3 nodes, 12 GPUs; adjust -N).
 #
 #SBATCH -J overlap_test
@@ -41,8 +46,8 @@ RUN=${RUN:-/scratch/geert/hichan_run}
 INPUT=${INPUT:-input.nml}
 RESTART=${RESTART:-data/restart}
 NSTEP=${NSTEP:-100}
-TLIM=${TLIM:-15}
-RUNS=${RUNS:-A S B H C D}
+TLIM=${TLIM:-12}
+RUNS=${RUNS:-A B L F G}
 export LD_LIBRARY_PATH=$HICHAN/dependencies/cuDecomp/build/lib:$LD_LIBRARY_PATH
 export OMP_NUM_THREADS=1
 export NCCL_DEBUG=WARN
@@ -77,7 +82,11 @@ declare -A PAR=( [A]=""
   [B]="parallel:tr_overlap = .true.|parallel:tr_debug = 1"
   [H]="parallel:tr_overlap = .true.|parallel:tr_overlap_handle = .false.|parallel:tr_debug = 1"
   [C]="parallel:transpose_prec = 'single'"
-  [D]="parallel:tr_overlap = .true.|parallel:transpose_prec = 'single'" )
+  [D]="parallel:tr_overlap = .true.|parallel:transpose_prec = 'single'"
+  [L]="parallel:tr_overlap = .true.|parallel:tr_debug = 1"
+  [F]="parallel:fft_2d = .true."
+  [G]="parallel:fft_2d = .true.|parallel:tr_overlap = .true.|parallel:tr_debug = 1" )
+declare -A ENVR=( [L]="NCCL_LAUNCH_ORDER_IMPLICIT=1" )
 declare -A RC
 for r in $RUNS; do
   d=test_${J}_$r; mkdir -p $d
@@ -86,9 +95,9 @@ for r in $RUNS; do
          "output:data_dir = '$d'" "output:iout_restart = $NSTEP" "output:iout_log = 50" "output:timing = .true." \
          "output:stats_restart = .false." "output:iout_field = 0" "output:tout_samples = 0." "output:iout_samples = 0" \
          "${extra[@]}"
-  echo "== run $r: ${PAR[$r]:-(as in the input)}: $RUN/input_test_${J}_$r.nml -> $RUN/$d"
+  echo "== run $r: ${PAR[$r]:-(as in the input)}${ENVR[$r]:+ with ${ENVR[$r]}}: $RUN/input_test_${J}_$r.nml -> $RUN/$d"
   t0=$(date +%s)
-  srun --mpi=pmix --time=$TLIM env $NCCL_TASK_ENV $HICHAN/build/hichan input_test_${J}_$r.nml > $d/out.txt 2>&1
+  srun --mpi=pmix --time=$TLIM env $NCCL_TASK_ENV ${ENVR[$r]} $HICHAN/build/hichan input_test_${J}_$r.nml > $d/out.txt 2>&1
   RC[$r]=$?
   echo "   exit code ${RC[$r]} after $(( $(date +%s) - t0 )) s"
 done
@@ -104,7 +113,8 @@ for r in $RUNS; do
   if [ "${RC[$r]}" != 0 ]; then
     echo "      FAILED or STOPPED (exit code ${RC[$r]}; time limit $TLIM min); last lines of $RUN/$d/out.txt:"
     grep -v "^srun\|slurmstepd" $d/out.txt | tail -4 | sed 's/^/        /'
-    grep -q "tr_debug" $d/out.txt && grep "tr_debug" $d/out.txt | tail -1 | sed 's/^/      last pipeline call:/'
+    grep -q "tr_debug" $d/out.txt && grep "tr_debug" $d/out.txt | grep -v watchdog | tail -1 | sed 's/^/      last pipeline call:/'
+    grep -h "watchdog" $d/out.txt | sort -k5n | sed 's/^/      /'
   fi
 done
 same() { [ -f test_${J}_$1/log.dat ] && [ -f test_${J}_$2/log.dat ] && \
@@ -115,7 +125,7 @@ check() {  # check <run> <reference>
   elif same $1 $2; then echo "  $1 = $2: log.dat identical (overlap correct)"
   else echo "  $1 and $2: log.dat DIFFERENT -- please send me $RUN/test_${J}_$1/log.dat and _$2/log.dat"; fi
 }
-check S A; check B A; check H A; check D C
+check S A; check B A; check H A; check L A; check D C; check G F
 if [[ " $RUNS " == *" A "* && " $RUNS " == *" C "* ]]; then
   echo "  A vs C (single-precision transposes), last log lines:"
   tail -1 test_${J}_A/log.dat | cut -c1-110 | sed 's/^/     A /'

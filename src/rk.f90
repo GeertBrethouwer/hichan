@@ -14,7 +14,7 @@ module mod_rk
   use mod_param
   use mod_decomp , only: nkx,nkz,nzA,nyA,yA_lo,zA_lo
   use mod_fields
-  use mod_fft    , only: fwd_fft,bwd_fft,bwd_start,bwd_finish,fwd_launch,pipe_sync,trace
+  use mod_fft    , only: fwd_fft,bwd_fft,bwd_start,bwd_finish,fwd_launch,pipe_sync,trace,host_wait
   use mod_timer  , only: tic,toc,tm_nl,tm_dt,tm_vsolve,tm_ssolve,tm_fft
   use mod_ysolve , only: deriv1,deriv1m,add_lap,pressure_step,scalar_solve,cfr_correct,kxv,kzv,mean_owner,i00,j00, &
                          set_implicit_guess,pressure_step_implicit,cfr_correct_implicit,mean_gradient_max, &
@@ -437,8 +437,10 @@ contains
         end do
       end do
     end do
-    !$acc wait(1)
+    call host_wait(1,'compute_dt')
+    call trace('dt_allred ',0,1,.false.)
     call MPI_ALLREDUCE(MPI_IN_PLACE,cmax,1,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,ierr)
+    call trace('dt_allred ',0,1,.true.)
     dta = cfl/max(cmax,1.e-12_rp)
     !
     ! the theta-method is unconditionally stable for theta >= 1/2; for theta < 1/2 the
