@@ -53,7 +53,7 @@ module mod_param
   !
   ! &init
   !
-  character(len=16) :: init_type = 'laminar' ! 'laminar', 'noise', 'restart', 'mode'
+  character(len=16) :: init_type = 'laminar' ! 'laminar', 'noise', 'largescale', 'zero', 'zero_noise', 'mode', 'restart'
   real(rp) :: init_amp = 0.1_rp              ! 'noise'/'mode': amplitude; 'largescale': rms of the large scales
   real(rp) :: init_noise = 0.01_rp           ! 'largescale': rms of the superposed small-scale noise
   integer  :: ls_nmin = 10, ls_nmax = 40     ! 'largescale': wavelengths L/ls_nmax ... L/ls_nmin in x and z
@@ -258,6 +258,9 @@ contains
       write(*,fi) 'nstep (steps of this run)',nstep
       if(tmax < huge(1._rp)) write(*,fr) 'tmax',tmax
       write(*,f1) 'initial condition',trim(init_type)
+      if((trim(init_type) == 'zero' .or. trim(init_type) == 'zero_noise') .and. forcing == 'cfr') &
+        write(*,'(a)') '  NOTE: no flow at t = 0, but forcing = ''cfr'' imposes ubulk from the first step on (impulsive start;'// &
+                       ' forcing = ''cpg'' with dpdx = 0 for a flow driven only by buoyancy)'
       if(trim(init_type) == 'largescale') then
         write(*,fi) '  wavelengths L/n, n from ... to',ls_nmin,min(ls_nmax,nx/2-1),min(ls_nmax,nz/2-1)
         write(*,fr) '  rms large scales, rms noise',init_amp,init_noise
