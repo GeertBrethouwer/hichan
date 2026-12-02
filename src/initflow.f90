@@ -152,6 +152,8 @@ contains
     else
       ulam = 0.5_rp*dpdx*re
     end if
+    ! zero, zero_noise: no mean flow (zero_noise: plus the disturbance of noise, rms init_amp in velocity units)
+    if(trim(init_type) == 'zero' .or. trim(init_type) == 'zero_noise') ulam = 0._rp
     if(kx_lo == 1 .and. kz_lo == 1) then
       do k=1,ny
         u(1,1,k) = ulam*(1._rp-yg(k)**2)
@@ -159,8 +161,8 @@ contains
     end if
     !
     select case(trim(init_type))
-    case('laminar','restart')
-    case('noise')
+    case('laminar','restart','zero')
+    case('noise','zero_noise')
       mmax_x = max(1,nx/6); mmax_z = max(1,nz/6)
       do k=2,ny-1
         do j=1,nkz
