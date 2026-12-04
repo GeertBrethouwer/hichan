@@ -359,6 +359,10 @@ seconds and check the GPU results against known values.
 
 ## Input (`input.nml`)
 
+HiCHAN reads `input.nml` in the directory where it runs, or the file given as its first argument
+(`hichan case2.nml`, e.g. several inputs in one run directory). Its standard output (set-up, log lines) is flushed
+at once, so a job that is stopped loses nothing of it.
+
 Performance tuning through the input file is described in [PERF.md](PERF.md).
 
 

@@ -1,5 +1,5 @@
 !
-! input parameters (namelist file input.nml) and derived quantities
+! input parameters (namelist file: the first command-line argument, else input.nml) and derived quantities
 !
 module mod_param
   use mpi
@@ -140,6 +140,7 @@ contains
     implicit none
     integer, intent(in) :: myid
     integer :: iunit,ios
+    character(len=512) :: infile
     namelist /grid/ nx,ny,nz,lx,lz,grid_type,grid_alpha,grid_file,fd_order,dealias
     namelist /physics/ re,forcing,ubulk,dpdx,ns_method,vv_neumann,nl_form,visc_theta,impl_maxit,impl_tol,pres_lu_stored
     namelist /time/ nstep,tmax,wall_time_max,dt,fixed_dt,dt_max,dt_growth,cfl,cfl_visc,rk_stages
@@ -152,8 +153,11 @@ contains
     namelist /parallel/ pdims,transpose_lib,transpose_prec,cudecomp_t_backend,cudecomp_enable_nccl,cudecomp_enable_nvshmem, &
                         fft_2d
     !
-    open(newunit=iunit,file='input.nml',status='old',action='read',iostat=ios)
-    if(ios /= 0) call abort_run('cannot open input.nml')
+    ! the input file: the first command-line argument (e.g. hichan input_test.nml), else input.nml
+    infile = 'input.nml'
+    if(command_argument_count() >= 1) call get_command_argument(1,infile)
+    open(newunit=iunit,file=trim(infile),status='old',action='read',iostat=ios)
+    if(ios /= 0) call abort_run('cannot open the input file '//trim(infile))
     read(iunit,nml=grid    ,iostat=ios); if(ios /= 0) call abort_run('error reading namelist &grid')
     rewind(iunit)
     read(iunit,nml=physics ,iostat=ios); if(ios /= 0) call abort_run('error reading namelist &physics')
@@ -282,6 +286,7 @@ contains
       if(timing) write(*,f1) 'timers (timing_report.txt etc.)',merge('on, GPU-synchronised','on                  ', &
                                                                      timing_sync)
       write(*,'(a)') ' ===================================================================================='
+      flush(6)
     end subroutine print_setup
   end subroutine read_input
   !
