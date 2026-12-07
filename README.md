@@ -50,7 +50,8 @@ src/main.f90       main program
 configs/           machine settings (arrhenius.mk, generic_gpu.mk)
 examples/          input_reference.nml (every input item, commented), ts_wave (paper Sec. 5.1, check.py),
                    scalar_check (exact laminar scalar solutions), rayleigh_benard and vertical_channel
-                   (active scalars, check.py), retau180, retau395 (paper Sec. 5.3), arrhenius_job.sh
+                   (active scalars, check.py), retau180, retau395 (paper Sec. 5.3), arrhenius_job.sh,
+                   arrhenius_1gpu.sh (one GPU)
 tools/             build_cudecomp.sh, get_diezdecomp.sh, os_mode.py (Orr–Sommerfeld modes), plot_stats.py (wall units),
                    restart_slices.py (2D slices from a restart file -> .mat), plot_slices.m (MATLAB/Octave),
                    mean_tauw.m (time-averaged tau_w, u_tau, Re_tau and wall scalar gradients from
@@ -350,7 +351,8 @@ jobs only (between nodes MPI needs them).
 
 Run time: `export LD_LIBRARY_PATH=$PWD/dependencies/cuDecomp/build/lib:$LD_LIBRARY_PATH`, one MPI rank per GPU
 (4 per Arrhenius node). The process grid and the communication backend are autotuned by cuDecomp when
-`pdims = 0,0` and `cudecomp_t_backend = 0`. See `examples/arrhenius_job.sh`.
+`pdims = 0,0` and `cudecomp_t_backend = 0`. See `examples/arrhenius_job.sh`. For one GPU (one rank, `pdims = 0,0` or `1,1`) use
+`examples/arrhenius_1gpu.sh` (run directory and input file as `RUN`, `INPUT`).
 
 **Note:** the GPU build could not be compiled or run where this code was written (no NVIDIA compiler or GPU was
 available). The OpenACC directives were checked with `gfortran -fopenacc`, and the cuFFT branch was checked by
