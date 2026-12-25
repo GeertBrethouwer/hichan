@@ -11,6 +11,7 @@
 !
 program hichan
   use mpi
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use mod_types
   use mod_param
   use mod_decomp
@@ -76,6 +77,8 @@ program hichan
     call init_fields(u,v,w,s)
     time = 0._rp; istep = 0; dtcur = dt
   end if
+  if(.not.fields_finite(u,v,w,s,nscal)) call abort_run('non-finite initial velocity or scalar')
+  if(.not.ieee_is_finite(time) .or. .not.ieee_is_finite(dtcur)) call abort_run('non-finite initial time or step')
   istep0 = istep
   if(ns_method == 'vv') call vv_state_from_velocity(u,v,w)
   !
@@ -90,6 +93,7 @@ program hichan
     write(ilog,*)
   end if
   divm = divergence_max(u,v,w,tmp1)
+  if(divm > 1.e3_rp) call abort_run("non-finite or excessive initial divergence")
   call log_line(ilog,istep,time,dtcur,divm,u,v,w,s,dpdx_applied)
   if(myid == 0) call log_line_stdout()
   !
@@ -110,6 +114,8 @@ program hichan
     call tic(tm_rk)
     call rk_step(time,dtcur)
     call toc(tm_rk)
+    if(.not.fields_finite(u,v,w,s,nscal)) call abort_run('non-finite velocity or scalar')
+    if(.not.ieee_is_finite(time) .or. .not.ieee_is_finite(dtcur)) call abort_run('non-finite time or step')
     istep = istep+1
     is_done = (istep-istep0 >= nstep) .or. (time >= tmax)   ! nstep: steps of this run (also after a restart)
     if(mod(istep,iout_log) == 0 .or. is_done) then
@@ -117,7 +123,7 @@ program hichan
       divm = divergence_max(u,v,w,tmp1)
       call log_line(ilog,istep,time,dtcur,divm,u,v,w,s,dpdx_applied)
       if(myid == 0) call log_line_stdout()
-      if(divm /= divm .or. divm > 1.e3_rp) then
+      if(.not.ieee_is_finite(divm) .or. divm > 1.e3_rp) then
         if(myid == 0) write(*,'(a)') ' HiCHAN: the simulation diverged (NaN or huge divergence)'
         call MPI_ABORT(MPI_COMM_WORLD,2,ierr)
       end if

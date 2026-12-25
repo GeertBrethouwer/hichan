@@ -157,7 +157,8 @@ are set. The explicit part `(1−θ)` and the right-hand side follow Eq. (13).
 
 * `'advective'` (default): `u·∇s`, 4 FFTs per scalar and RK stage.
 * `'divergence'`: `∇·(u s)`. Also 4 FFTs. It conserves the mean scalar exactly, but not the variance.
-* `'skew'`: `½[u·∇s + ∇·(u s)]`, 8 FFTs. It **conserves the scalar variance ∫s² discretely**, so grid-scale
+* `'skew'`: `½[u·∇s + ∇·(u s)]`, 8 FFTs. It **conserves the scalar variance ∫s² discretely, except for
+  a truncation error of the wall rows in y**, so grid-scale
   scalar fluctuations cannot grow through advection. This is the robust choice for under-resolved scalars:
   high Péclet number at the grid scale, Pr > 1, or active scalars, where scalar noise feeds back into the
   flow.
@@ -228,7 +229,13 @@ buoyancy force.
     zero but of truncation size, so `div_max` in `log.dat` reports this wall-row value (≈1e-9 for a resolved
     linear mode; up to 1e-2 in strongly under-resolved transition). u = w = 0 at the walls exactly.
   * `'compact'`: the boundary row of the compact D1. The divergence is then at round-off at every point,
-    including the walls, but the wall closure is less accurate.
+    including the walls, but with the legacy wall closure it is less accurate. The initial velocity is first
+    corrected (a cubic in y, proportional to its wall mismatch) so that it satisfies this row.
+  * **Start-up with `'explicit'`:** the initial field satisfies the compact row, not the explicit one. With the
+    legacy closure the jump in the first step leaves a first-order error in time, 1.5e-7 at Δt = 0.025 in the
+    manufactured solution with Ny = 33, against a spatial error of 6e-5. Correcting the initial field as for `'compact'`
+    restores 3rd order, but makes the total error 3–6× larger, so it is not done. With `y_closure = 'full_order'` both
+    choices are 3rd order.
 * **Restrictions and differences from `'im'`:**
   * The viscous terms are always implicit, so `visc_theta`, `impl_maxit` and `impl_tol` are ignored.
   * The time step obeys only the advective (and gravity-wave) limit, kept piecewise constant as in the
@@ -238,6 +245,35 @@ buoyancy force.
   * Restart files hold u, v, w and the scalars, so a run can be restarted with either method; φ and ω are
     rebuilt from the velocity.
 
+### Full-order wall closure (`y_closure = 'full_order'`)
+
+The legacy wall rows of D1 and D2 are 3rd order (4th/5th with `fd_order = 8`) and limit the velocity to 4th order. This
+option (in `&grid`; the default is `'legacy'`) replaces the rows without a centred compact stencil, 1, 2 or 3 per
+wall for order 4, 6 or 8, by explicit rows on p+1 (D1) and p+2 (D2) points. The compact interior is unchanged, and the
+influence-matrix and velocity–vorticity solvers use the same operators.
+
+TS wave, Re = 5000, α = 1.12 (`examples/ts_wave`), 6th order, error of the decay rate at Ny = 65 / 129 with θ = 0.5,
+Δt = 0.005:
+
+| | `'legacy'` | `'full_order'` |
+|---|---|---|
+| `'im'` | 1.1e-7 / 2.1e-8 | 6.1e-7 / 9.6e-9 |
+| `'vv'`, `vv_neumann = 'explicit'` | 6.4e-6 / 4.6e-7 | 5.5e-7 / 1.1e-8 |
+| `'vv'`, `vv_neumann = 'compact'` | 4.2e-5 / 4.6e-6 | 1.7e-6 / 2.7e-8 |
+
+The growth rate of one mode can profit from cancelling errors (`'im'`, Ny = 65); the error of the whole eigenfunction
+of a growing wave (Re = 10⁴, α = 1, Ny = 65, `'im'`) falls from 2.8e-3 to 1.3e-4 (6th order) and from 4.0e-3 to 4.4e-5
+(8th order). The manufactured solution (tests/README_MMS.md) gains a factor 300 at Ny = 33. There `vv_neumann = 'compact'`
+is the better choice with this closure, clearly so for 8th order: the 6-point wall derivative of `'explicit'` is only 5th order.
+
+* **Cost** (32 × 65 × 32, one scalar, one CPU core): 20–45 % more time per step. The half-bandwidths of B1/B2 grow from
+  2/3 to 6/7 (6th order) and from 4/5 to 8/9 (8th order), which also costs memory (work array and stored pressure LU).
+* **Time step:** the explicit viscous limit uses a bound of the norm of D2 (its eigenvalues can be complex), 1.6× (6th)
+  and 3.4× (8th order) the legacy value at Ny = 65, and `cfl_visc` is capped at 1.5. This matters only where the
+  viscous limit sets Δt.
+* A coarse turbulent minimal channel (Re_b = 2800, 16×65×16, α_s = 3) runs stably to t = 40 with 6th and 8th order,
+  Re_τ within 2 % of the legacy closure. Not yet run on a GPU.
+
 ### Differences from the paper (all deliberate)
 
 * The paper's nested superposition (B.9 and Eq. 23) is merged into one 6×6 influence matrix per wavenumber.
@@ -245,6 +281,8 @@ buoyancy force.
 * In the explicit scheme the viscous term is advanced with the RK3 weights `γ_q, ζ_q` (3rd order), not with
   `β_q` alone (Eq. B.1). With `β_q` alone the composition of the three sub-steps is only first-order accurate for
   the viscous term.
+* The pressure of the last substep belongs to the time t − Δt/6, not to the time t of the velocity (3 and 4 stages).
+  Compared at t it is only first-order accurate; the velocity is not affected.
 * With explicit viscous terms, the time step obeys both RK3 limits (`cfl`, `cfl_visc`). With θ ≥ 1/2 (velocity
   or scalars) the diffusive limit is dropped; for 0 < θ < 1/2 it is applied with the effective diffusivity
   (1−2θ)ν.
@@ -278,6 +316,9 @@ buoyancy force.
 | Single-precision transposes (`transpose_prec = 'single'`, MPI and diezDecomp, CPU and OpenACC builds) | identical on 1, 3 and 4 ranks (rounding is decomposition independent); MPI and diezDecomp bit-identical. TS wave (amplitude 1e-6): decay rate as with double to 5e-8 (relative). Turbulent channel 32×65×32 restarted from a developed field, t = 0–40: the trajectories separate slowly (relative difference of the kinetic energy 1e-7 at t = 18, 2e-5 at t = 40, chaotic growth). Statistics over t = 10–40 agree to all printed digits: Re_τ 201.87, U_c⁺ 16.057, u_rms⁺ 2.635, −uv⁺ 0.788. Divergence still ~1e-14 |
 | Restart | 20 steps straight vs. 10 + restart + 10 (restarting on 3 instead of 2 ranks): bit-identical |
 | OpenACC code path | built with `gfortran -fopenacc` (host fallback), with cuFFT emulated by FFTW using the same layout parameters: results identical to the CPU build |
+
+Every step, at the start and after reading a restart file, all velocity and scalar coefficients are checked: a NaN or
+Inf in a single coefficient on any rank stops the run (a max reduction alone can hide it; `tests/mms_run.sh finite`).
 
 ## Building
 
@@ -373,7 +414,7 @@ comment, items that are not given keep their defaults, and per-scalar items are 
 
 | namelist | contents |
 |---|---|
-| `&grid` | `nx, nz` (Fourier modes, even), `ny` (points incl. walls), `lx, lz`, `grid_type` (`tanh`/`uniform`/`file`), `grid_alpha` (α_s of Eq. 41), `grid_file`, `fd_order` (4, 6 or 8), `dealias` |
+| `&grid` | `nx, nz` (Fourier modes, even), `ny` (points incl. walls), `lx, lz`, `grid_type` (`tanh`/`uniform`/`file`), `grid_alpha` (α_s of Eq. 41), `grid_file`, `fd_order` (4, 6 or 8), `y_closure` (`legacy`/`full_order`), `dealias` |
 | `&physics` | `re` (U h/ν), `forcing` (`cfr`/`cpg`), `ubulk`, `dpdx`, `ns_method` (`im`: Lenaers et al. 2014, influence matrix; `vv`: velocity–vorticity, Lluesma-Rodríguez et al. 2021), `vv_neumann` (`explicit`/`compact`), `nl_form` (`rotational`/`advective`), `visc_theta` (0 = explicit, B.1; > 0 = implicit, B.2), `impl_maxit`, `impl_tol`, `pres_lu_stored` (pressure matrices factorised once at start-up, +40 B per point, +72 with `fd_order = 8`; see PERF.md) |
 | `&time` | `nstep` (number of steps of this run, counted from the start or the restart step), `tmax`, `wall_time_max` (s), `fixed_dt`, `dt` (fixed dt, or the first step: default 1e-5), `dt_max`, `dt_growth` (max. growth of the adaptive dt per step, default 1.1), `cfl`, `cfl_visc` |
 | `&init` | `init_type` (`laminar`/`noise`/`largescale`/`zero`/`zero_noise`/`mode`/`restart`; `zero`: fluid at rest, `zero_noise`: at rest plus the disturbance of `noise` with rms `init_amp`; with `forcing = 'cfr'` the flow rate is imposed from the first step on, use `forcing = 'cpg'`, `dpdx = 0` for a flow driven only by buoyancy), `init_amp`, `init_noise`, `ls_nmin`, `ls_nmax` (`largescale`: wavelengths L/ls_nmax … L/ls_nmin in x and z, plus small-scale noise), `init_seed`, `mode_file`, `mode_kx`, `mode_kz`, `restart_file`, `reset_time` |

@@ -13,11 +13,11 @@
 !
 module mod_compact
   use mod_types
-  use mod_param, only: abort_run
+  use mod_param, only: abort_run,y_closure
   implicit none
   private
   public :: init_grid,init_compact,mat_band_apply
-  integer, parameter, public :: nbw = 5        ! max. half-bandwidth of B1/B2 (3 for orders 4 and 6, 5 for order 8)
+  integer, parameter, public :: nbw = 9        ! max. half-bandwidth, including full-order boundary rows
   real(rp), allocatable, public :: yg(:)       ! grid points y(1:ny), y(1) = -1, y(ny) = 1
   real(rp), allocatable, public :: a1(:,:),a2(:,:) ! (-1:1   ,ny)
   real(rp), allocatable, public :: b1(:,:),b2(:,:) ! (-nbw:nbw,ny)
@@ -148,6 +148,7 @@ contains
       dyc(j) = min(yg(j+1)-yg(j),yg(j)-yg(j-1))
     end do
     lam2max = spectral_radius_d2(ny)
+    if(y_closure == "full_order") lam2max = diffusion_bound(ny)
     call wall_derivative(yg(1:6),yg(1),ew1)
     call wall_derivative(yg(ny-5:ny),yg(ny),ewn)
     select case(order)
@@ -224,9 +225,18 @@ contains
     !
     implicit none
     integer, intent(in)  :: i,ny,order,der
-    integer, intent(out) :: nl,lo(3),nr,ro(7)
+    integer, intent(out) :: nl,lo(3),nr,ro(10)
     integer :: k
     lo(:) = 0; ro(:) = 0
+    if(y_closure == "full_order" .and. min(i-1,ny-i) <= order/2-2) then
+      nl=1; lo(1)=0; nr=order+der
+      if(i <= ny/2) then
+        ro(1:nr)=[(k-i,k=1,nr)]
+      else
+        ro(1:nr)=[(k-i,k=ny-nr+1,ny)]
+      end if
+      return
+    end if
     if(order == 8) then
       if(i == 1 .or. i == ny) then
         ! explicit one-sided wall row
@@ -295,8 +305,8 @@ contains
     implicit none
     integer , intent(in) :: i,ny,order,der
     real(rp), intent(out) :: a(-1:1),b(-nbw:nbw)
-    integer :: nl,lo(3),nr,ro(7),nu,m,c,ia(2),na
-    real(rp) :: mat(9,9),rhs(9),h,x
+    integer :: nl,lo(3),nr,ro(10),nu,m,c,ia(2),na
+    real(rp) :: mat(12,12),rhs(12),h,x
     call stencil(i,ny,order,der,nl,lo,nr,ro)
     h = (yg(min(i+1,ny))-yg(max(i-1,1)))
     na = 0
@@ -467,6 +477,23 @@ contains
       end do
     end do
   end subroutine mat_band_apply
+  !
+  real(rp) function diffusion_bound(n)
+    ! Induced infinity-norm bound on interior rows, including wall columns.
+    ! Full-order one-sided closures can have complex eigenvalues.
+    integer, intent(in) :: n
+    real(rp) :: f(n),g(n),bs(n)
+    integer :: j
+    f=0; bs=0
+    do j=1,n
+      f(j)=1
+      call mat_band_apply(n,nbw,b2,f,g)
+      call thomas_solve(n,t2w,t2d,t2u,g)
+      bs=bs+abs(g)
+      f(j)=0
+    end do
+    diffusion_bound=maxval(bs(2:n-1))
+  end function diffusion_bound
   !
   real(rp) function spectral_radius_d2(ny)
     !

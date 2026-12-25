@@ -30,10 +30,10 @@ module mod_ysolve
   use mod_compact, only: nbw,ca1 => a1,cb1 => b1,ca2 => a2,cb2 => b2,ct1w => t1w,ct1d => t1d,ct1u => t1u, &
                          ct2w => t2w,ct2d => t2d,ct2u => t2u,cc1 => c1,ccn => cn,cnc1 => nc1,cncn => ncn, &
                          cwq => wq,ckl1 => kl1,cku1 => ku1,ckl2 => kl2,cku2 => ku2,cew1 => ew1,cewn => ewn, &
-                         cb1m => b1m,ct1mw => t1mw,ct1md => t1md,ct1mu => t1mu,crxi => rxi
+                         cb1m => b1m,ct1mw => t1mw,ct1md => t1md,ct1mu => t1mu,crxi => rxi,cyg => yg
   implicit none
   private
-  public :: init_ysolve,deriv1,deriv1m,add_lap,pressure_step,scalar_solve,cfr_correct,divergence_max, &
+  public :: init_ysolve,deriv1,deriv1m,fields_finite,add_lap,pressure_step,scalar_solve,cfr_correct,divergence_max, &
             wall_gradient,mean_owner,i00,j00,kxv,kzv,kmod,ismean, &
             init_implicit,set_implicit_guess,pressure_step_implicit,cfr_correct_implicit,mean_gradient_max, &
             init_vv,vv_state_from_velocity,vv_rhs_terms,vv_step,vv_cfr
@@ -69,6 +69,7 @@ module mod_ysolve
   complex(rp), allocatable :: wa(:,:,:),wb(:,:,:)
   real(rp), allocatable :: hinv_c(:,:,:,:),ginv_v(:,:,:,:),hinv_v(:,:,:)
   real(rp) :: c_cached_vv(4) = -1._rp
+  real(rp), allocatable :: vv_lift(:,:)
   real(rp), allocatable :: dw1(:),dwn(:)    ! wall-derivative functionals used for dv/dy = 0
   integer :: ndw1,ndwn
 contains
@@ -937,25 +938,66 @@ contains
     end do
   end subroutine scalar_solve
   !
+  ! .true. if all velocity and scalar coefficients are finite on all ranks.
+  ! Use an explicit integer flag, never MPI_MAX on a potentially NaN value.
+  logical function fields_finite(u,v,w,s,nscal)
+    use mpi
+    integer, intent(in) :: nscal
+    complex(rp), intent(in) :: u(nkx,nkz,ny),v(nkx,nkz,ny),w(nkx,nkz,ny),s(nkx,nkz,ny,max(nscal,1))
+    integer :: bad,i,j,r,n,ierr
+    bad=0
+    !$acc parallel loop collapse(3) default(present) private(n) reduction(max:bad) async(1)
+    do r=1,ny
+      do j=1,nkz
+        do i=1,nkx
+          if(.not.(finite_z(u(i,j,r)).and.finite_z(v(i,j,r)).and.finite_z(w(i,j,r)))) bad=1
+          do n=1,nscal
+            if(.not.finite_z(s(i,j,r,n))) bad=1
+          end do
+        end do
+      end do
+    end do
+    !$acc wait(1)
+    call MPI_ALLREDUCE(MPI_IN_PLACE,bad,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierr)
+    fields_finite=(bad == 0)
+  end function fields_finite
+  !
+  logical function finite_z(z)
+    !$acc routine seq
+    complex(rp), intent(in) :: z
+    ! IEEE exponent-bit test avoids NaN comparison optimizations in fast-math GPU builds.
+    integer(i8), parameter :: expmask=int(z'7ff0000000000000',i8)
+    finite_z=iand(transfer(real(z,rp),0_i8),expmask)/=expmask .and. &
+             iand(transfer(aimag(z),0_i8),expmask)/=expmask
+  end function finite_z
+  !
   real(rp) function divergence_max(u,v,w,tmp)
     use mpi
     implicit none
     complex(rp), intent(in) :: u(nkx,nkz,ny),v(nkx,nkz,ny),w(nkx,nkz,ny)
     complex(rp) :: tmp(nkx,nkz,ny)
     real(rp) :: dm
-    integer :: i,j,r,ierr
+    complex(rp) :: d
+    integer :: i,j,r,ierr,bad
     call deriv1(v,tmp)
-    dm = 0._rp
-    !$acc parallel loop collapse(3) default(present) reduction(max:dm) async(1)
+    dm = 0._rp; bad=0
+    !$acc parallel loop collapse(3) default(present) private(d) reduction(max:dm,bad) async(1)
     do r=1,ny
       do j=1,nkz
         do i=1,nkx
-          dm = max(dm,abs(cmplx(0._rp,kxv(i),rp)*u(i,j,r)+cmplx(0._rp,kzv(j),rp)*w(i,j,r)+tmp(i,j,r)))
+          d=cmplx(0._rp,kxv(i),rp)*u(i,j,r)+cmplx(0._rp,kzv(j),rp)*w(i,j,r)+tmp(i,j,r)
+          if(finite_z(d)) then
+            dm=max(dm,abs(d))
+          else
+            bad=1
+          end if
         end do
       end do
     end do
     !$acc wait(1)
     call MPI_ALLREDUCE(MPI_IN_PLACE,dm,1,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,ierr)
+    call MPI_ALLREDUCE(MPI_IN_PLACE,bad,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierr)
+    if(bad /= 0) dm=huge(dm)
     divergence_max = dm
   end function divergence_max
   !
@@ -1516,7 +1558,12 @@ contains
       dw1(:) = c1(:); dwn(:) = cn(:)
       ndw1 = nc1; ndwn = ncn
     end if
-    !$acc enter data copyin(dw1,dwn)
+    allocate(vv_lift(ny,2))
+    ! Smooth cubic lifts, zero at both walls; their wall derivatives are
+    ! (1,0) and (0,-1). Both supported wall stencils differentiate cubics exactly.
+    vv_lift(:,1)=(1._rp-cyg**2)*(1._rp-cyg)/4._rp
+    vv_lift(:,2)=(1._rp-cyg**2)*(1._rp+cyg)/4._rp
+    !$acc enter data copyin(dw1,dwn,vv_lift)
     !
     ! wall corrections of the (k-only) operator  k^2 - D2  used for (D2 - k^2) v = phi
     !
@@ -1567,14 +1614,61 @@ contains
     call bsolve(n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,.true.,.true.,x,uf)
   end subroutine hsolve_ab
   !
+  subroutine vv_lift_velocity(u,v,w)
+    !
+    ! vv_neumann = 'compact' only: make an initial or restarted velocity satisfy D1 v = 0 at the walls before phi and
+    ! omega_y are computed from it. v gets a smooth cubic correction proportional to its wall mismatch (round-off for
+    ! a field that is already compatible, e.g. a restart); omega_y and the mean flow are kept, and u and w follow
+    ! from continuity. Not done for 'explicit': there u, w and v from the pressure step satisfy the compact row, not
+    ! the explicit one, and the correction would add an error of truncation size to the initial field.
+    !
+    implicit none
+    complex(rp), intent(inout) :: u(nkx,nkz,ny),v(nkx,nkz,ny),w(nkx,nkz,ny)
+    integer :: i,j,r
+    real(rp) :: k2
+    complex(rp) :: db,dt,o
+    !$acc parallel loop gang vector collapse(2) default(present) private(k2,db,dt,o) async(1)
+    do j=1,nkz
+      do i=1,nkx
+        if(.not.(ismean(i,j) .or. isnyq(j))) then
+          k2 = kmod(i,j)**2
+          v(i,j,1) = 0; v(i,j,ny) = 0
+          db = 0; dt = 0
+          !$acc loop seq
+          do r=1,ndw1
+            db = db + dw1(r)*v(i,j,r)
+          end do
+          !$acc loop seq
+          do r=ny-ndwn+1,ny
+            dt = dt + dwn(r)*v(i,j,r)
+          end do
+          !$acc loop seq
+          do r=1,ny
+            v(i,j,r) = v(i,j,r) - db*vv_lift(r,1) + dt*vv_lift(r,2)
+          end do
+          call dcol(nkx,nkz,ny,i,j,b1,t1w,t1d,t1u,v,wa)
+          !$acc loop seq
+          do r=2,ny-1
+            o = cmplx(0._rp,kzv(j),rp)*u(i,j,r) - cmplx(0._rp,kxv(i),rp)*w(i,j,r)
+            u(i,j,r) = (cmplx(0._rp,kxv(i),rp)*wa(i,j,r) - cmplx(0._rp,kzv(j),rp)*o)/k2
+            w(i,j,r) = (cmplx(0._rp,kzv(j),rp)*wa(i,j,r) + cmplx(0._rp,kxv(i),rp)*o)/k2
+          end do
+          u(i,j,1) = 0; u(i,j,ny) = 0; w(i,j,1) = 0; w(i,j,ny) = 0
+        end if
+      end do
+    end do
+    !$acc wait(1)
+  end subroutine vv_lift_velocity
+  !
   subroutine vv_state_from_velocity(u,v,w)
     !
     ! phi = (D2 - k^2) v and omega_y = i kz u - i kx w (mean columns: U00 in om, W00 in phv)
     !
     implicit none
-    complex(rp), intent(in) :: u(nkx,nkz,ny),v(nkx,nkz,ny),w(nkx,nkz,ny)
+    complex(rp), intent(inout) :: u(nkx,nkz,ny),v(nkx,nkz,ny),w(nkx,nkz,ny)
     integer :: i,j,r
     real(rp) :: k2
+    if(vv_neumann == 'compact') call vv_lift_velocity(u,v,w)
     !$acc parallel loop gang vector collapse(2) default(present) private(k2) async(1)
     do j=1,nkz
       do i=1,nkx

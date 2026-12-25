@@ -24,7 +24,7 @@ tests/mms_run.sh run 129 0.002 re=1000 nscal=2 scal_form=skew scal_theta=0.5 bc1
 ```
 
 `mms_run.sh TEST NY DT key=value...` writes `input.nml` and runs `build/mms` (`NP=` ranks, `pdims=`). Keys: `re`,
-`nl_form`, `visc_theta`, `ns_method`, `fd_order`, `grid_alpha`, `nx`, `nz`, `tend`, `nscal`, `scal_form`,
+`nl_form`, `visc_theta`, `ns_method`, `vv_neumann`, `fd_order`, `y_closure`, `grid_alpha`, `nx`, `nz`, `tend`, `nscal`, `scal_form`,
 `scal_theta`, `bc1`/`bc2` (wall conditions of scalars 1 and 2: DD, DN, ND, NN), `ri` (scalar 1; scalar 2 has 0.5),
 `rk` (`rk_stages`), `lu` (`pres_lu_stored`, default `.true.`).
 All runs use `forcing = 'cpg'` with `dpdx = 0` (the forcing contains the mean pressure gradient).
@@ -152,6 +152,31 @@ The divergence is at round-off.
 - Scalars at ny = 129: DD 1.0e-9 (6th order), NN 4.7e-8 (5th order).
 - vv divergence at ny = 129: 7.6e-9 (order 6: 5e-7).
 - Orders 4 and 6 give results bitwise identical to before the change.
+
+### y_closure = 'full_order'
+
+Explicit wall rows of the order of the scheme (key `y_closure=full_order`). Time-dependent runs as above (Re = 1000,
+dt = 2e-3, t = 0.5, nl_form = 'rotational'); largest velocity error / divergence:
+
+| fd_order, ny | im | vv, `vv_neumann=explicit` | vv, `vv_neumann=compact` |
+|---|---|---|---|
+| 6, 33 | 1.9e-7 / 9e-16 | 1.8e-7 / 2e-7 | 1.8e-7 / 1e-16 |
+| 6, 65 | 2.9e-9 / 3e-15 | 4.5e-9 / 4e-9 | 2.9e-9 / 3e-16 |
+| 8, 33 | 1.4e-9 / 3e-16 | 1.5e-7 / 2e-7 | 1.4e-9 / 3e-16 |
+| 8, 65 | 1.3e-10 / 2e-15 | 4.4e-9 / 4e-9 | 1.6e-10 / 3e-16 |
+
+- The 6th-order scheme is now 6th order for the velocity (legacy closure: 6.3e-5 and 4.2e-6, 4th order).
+- 8th order at ny = 65 is at the floor of the time error. With `vv_neumann = 'explicit'` the 6-point wall derivative
+  (5th order) limits it.
+
+**Order in time of vv** (Re = 1000, t = 0.1, fixed ny = 33, against dt = 0.0015625; dt = 0.025, 0.0125, 0.00625): 3rd order
+(3.0e-8, 3.7e-9, 4.6e-10), except `vv_neumann = 'explicit'` with the legacy closure: 1.5e-7, 6.9e-8, 2.9e-8, 1st order,
+from the start-up jump at the wall (README.md). The spatial error of that case is 6e-5.
+
+### Test `finite`
+
+`NP=4 tests/mms_run.sh finite 33 0.001 nscal=2 pdims=1,4`: a NaN in v or an Inf in the imaginary part of a scalar, in one
+coefficient on the last rank only, must be found on all ranks (`fields_finite`, `divergence_max`).
 
 ### rk_stages = 4
 

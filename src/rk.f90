@@ -359,7 +359,7 @@ contains
       nmax = max(nmax,diff(n)*max(0._rp,1._rp-2._rp*scal_theta(n)))
     end do
     if(nmax > 0._rp) then
-      dtv = cfl_visc/(nmax*(kxm**2+kzm**2+lam2max))
+      dtv = merge(min(cfl_visc,1.5_rp),cfl_visc,y_closure == 'full_order')/(nmax*(kxm**2+kzm**2+lam2max))
     else
       dtv = huge(1._rp)
     end if

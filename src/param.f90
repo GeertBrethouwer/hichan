@@ -17,6 +17,8 @@ module mod_param
   character(len=256) :: grid_file = 'grid.in'
   integer  :: fd_order = 6                 ! 4 -> (3-4-3), 6 -> (3-5-6-5-3) compact schemes, 8 -> 8th order
                                            !   (tridiagonal, explicit wall rows; as FDCHAN)
+  character(len=12) :: y_closure = 'legacy' ! wall closures: 'legacy' | 'full_order' (explicit rows of the
+                                           !   order of the scheme; the compact interior is the same)
   logical  :: dealias = .true.             ! 3/2 rule in x and z
   !
   ! &physics
@@ -141,7 +143,7 @@ contains
     integer, intent(in) :: myid
     integer :: iunit,ios
     character(len=512) :: infile
-    namelist /grid/ nx,ny,nz,lx,lz,grid_type,grid_alpha,grid_file,fd_order,dealias
+    namelist /grid/ nx,ny,nz,lx,lz,grid_type,grid_alpha,grid_file,fd_order,y_closure,dealias
     namelist /physics/ re,forcing,ubulk,dpdx,ns_method,vv_neumann,nl_form,visc_theta,impl_maxit,impl_tol,pres_lu_stored
     namelist /time/ nstep,tmax,wall_time_max,dt,fixed_dt,dt_max,dt_growth,cfl,cfl_visc,rk_stages
     namelist /init/ init_type,init_amp,init_noise,ls_nmin,ls_nmax,init_seed,mode_file,mode_kx,mode_kz,restart_file,reset_time
@@ -178,6 +180,8 @@ contains
     if(mod(nx,2) /= 0 .or. mod(nz,2) /= 0) call abort_run('nx and nz must be even')
     if(ny < 9) call abort_run('ny must be at least 9')
     if(all(fd_order /= [4,6,8])) call abort_run('fd_order must be 4, 6 or 8')
+    if(y_closure /= 'legacy' .and. y_closure /= 'full_order') call abort_run('y_closure must be legacy or full_order')
+    if(y_closure == 'full_order' .and. ny < fd_order+4) call abort_run('ny too small for full_order')
     if(dt <= 0._rp) call abort_run('dt must be > 0')
     if(all(rk_stages /= [3,4])) call abort_run('rk_stages must be 3 or 4')
     if(rk_stages == 4) then
@@ -233,6 +237,7 @@ contains
       write(*,f1) 'wall-normal grid',trim(grid_type)
       if(trim(grid_type) == 'tanh') write(*,fr) '  stretching alpha_s',grid_alpha
       write(*,fi) 'compact scheme order',fd_order
+      write(*,f1) 'wall closure',trim(y_closure)
       write(*,f1) '3/2 dealiasing',merge('yes','no ',dealias)
       write(*,fr) 'Reynolds number re',re
       if(forcing == 'cfr') then

@@ -336,6 +336,7 @@ end module mod_mms
 !
 program mms_test
   use mpi
+  use, intrinsic :: ieee_arithmetic, only: ieee_value,ieee_quiet_nan,ieee_positive_inf
   use mod_types
   use mod_param
   use mod_decomp
@@ -428,6 +429,22 @@ program mms_test
     e(1) = errmax(phi,eu,1,ny,ismean)
     e(2:3) = divergence_max(u,v,w,tmp1)
     call report('pressure    phi, div     ',e(1:2))
+  case('finite')
+    ! a NaN in v or an infinite imaginary part of a scalar on the last rank only must be seen by all ranks
+    if(nscal < 1) call abort_run('mms: test finite needs nscal >= 1')
+    u = 0; v = 0; w = 0; s = 0
+    !$acc update device(u,v,w,s)
+    if(.not.fields_finite(u,v,w,s,nscal)) call abort_run('mms: error, finite fields rejected')
+    if(myid == nproc-1) v(1,1,ny/2) = cmplx(ieee_value(0._rp,ieee_quiet_nan),0._rp,rp)
+    !$acc update device(v)
+    if(fields_finite(u,v,w,s,nscal)) call abort_run('mms: error, NaN in v not found')
+    es = divergence_max(u,v,w,tmp1)
+    if(es < 1.e3_rp) call abort_run('mms: error, NaN hidden in divergence_max')
+    v = 0
+    if(myid == nproc-1) s(1,1,ny/2,nscal) = cmplx(0._rp,ieee_value(0._rp,ieee_positive_inf),rp)
+    !$acc update device(v,s)
+    if(fields_finite(u,v,w,s,nscal)) call abort_run('mms: error, Inf in a scalar not found')
+    if(myid == 0) write(*,'(a,i4)') ' MMS finite: NaN and Inf on one rank found, ok; ranks',nproc
   case('run')
     call to_spectral(Q_VEL,0._rp,u,v,w)
     call pressure_step(u,v,w)   ! discrete projection of the initial field
