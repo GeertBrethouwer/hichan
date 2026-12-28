@@ -44,13 +44,15 @@ module mod_decomp
 #endif
   implicit none
   private
-  public :: init_decomp,finalize_decomp,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb
+  public :: init_decomp,finalize_decomp,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb, &
+            tra_x2y_send,tra_x2y_recv,tra_y2x_send,tra_y2x_recv,trb_y2z_send,trb_y2z_recv,trb_z2y_send,trb_z2y_recv
   integer, public :: myid,nproc,p1,p2,cx1,cx2
   integer, public :: zA_lo,nzA,yA_lo,nyA,kx_lo,nkx,kz_lo,nkz
   integer(i8), public :: tr_work_bytes = 0      ! memory of the transpose buffers / workspace (this rank)
   integer, parameter :: TL_MPI = 1, TL_CUDECOMP = 2, TL_DIEZ = 3
   integer :: tlib = TL_MPI
   logical, public :: tr_single = .false.        ! transposes in single precision
+  logical, public :: tr_split = .true.          ! split transposes available (all but cuDecomp in double precision)
 #if defined(_OPENACC)
   integer(acc_handle_kind), public :: istream
 #endif
@@ -123,6 +125,7 @@ contains
       call abort_run("transpose_lib must be 'auto', 'cudecomp', 'diezdecomp' or 'mpi'")
     end select
     tr_single = (transpose_prec == 'single')
+    tr_split = .not.(tlib == TL_CUDECOMP .and. .not.tr_single)
 #if defined(_OPENACC)
     istream = acc_get_cuda_stream(1)
 #endif
@@ -467,10 +470,130 @@ contains
   ! transposes
   ! ---------------------------------------------------------------------------
   !
+  ! ---------------------------------------------------------------------------
+  ! Transposes. Each one is split into a send part (pack, and the exchange) and a receive part (unpack),
+  ! so that the source and the destination can be the same buffer (mod_fft uses one FFT buffer for
+  ! both). This is possible for every library except cuDecomp in double precision, which transposes
+  ! directly from one array into the other (tr_split = .false.; tr_xa2ya etc. then call cuDecomp).
+  !
+  ! The pencil that touches an FFT may be stored with a larger leading dimension, so that the
+  ! truncation and zero padding of the 3/2 rule (and the scaling of the forward transform) are done in
+  ! the pack and unpack loops instead of in separate copies:
+  !   x-pencil of grid A, xa(ldx,nzA,nyA), ldx >= nxh (mx/2+1: the x-FFT array): the send multiplies by
+  !     sc and sends i <= nxh; the receive sets i > nxh to zero.
+  !   y-pencil of grid B, yb(ldz,nyA,nkx), ldz = nz (as stored) or mz (the z-FFT array): with ldz = mz
+  !     the send drops the padded modes and sends zero for the Nyquist mode nz/2+1, the receive drops
+  !     the Nyquist mode and zero-fills the padding (zsrc, zmode).
+  ! With ldx = nxh, sc = 1, ldz = nz these are the plain transposes (the same numbers to the last bit).
+  ! ---------------------------------------------------------------------------
+  !
+  pure integer function zsrc(j,ldz,n)
+    ! index in yb(ldz,...) of the grid-B mode j = 1..n; 0: send zero
+    !$acc routine seq
+    implicit none
+    integer, intent(in) :: j,ldz,n
+    if(ldz == n .or. j <= n/2) then
+      zsrc = j
+    else if(j == n/2+1) then
+      zsrc = 0
+    else
+      zsrc = j+ldz-n
+    end if
+  end function zsrc
+  !
+  pure integer function zmode(jj,ldz,n)
+    ! grid-B mode (1..n) that goes to index jj of yb(ldz,...); 0: zero (padding)
+    !$acc routine seq
+    implicit none
+    integer, intent(in) :: jj,ldz,n
+    if(ldz == n .or. jj <= n/2) then
+      zmode = jj
+    else if(jj > ldz-n+n/2+1) then
+      zmode = jj-(ldz-n)
+    else
+      zmode = 0
+    end if
+  end function zmode
+  !
   subroutine tr_xa2ya(xa,ya)
     implicit none
     complex(rp), intent(in ) :: xa(nxh,nzA,nyA)
     complex(rp), intent(out) :: ya(mz,nyA,nkx)
+#if defined(_USE_CUDECOMP)
+    integer :: istat
+    if(.not.tr_split) then
+      !$acc host_data use_device(xa,ya,work)
+      istat = cudecompTransposeXToY(ch,gd_a,xa,ya,work,CUDECOMP_DOUBLE_COMPLEX,stream=istream)
+      !$acc end host_data
+      call cud_check(istat,'XToY')
+      return
+    end if
+#endif
+    call tra_x2y_send(xa,nxh,1._rp)
+    call tra_x2y_recv(ya)
+  end subroutine tr_xa2ya
+  !
+  subroutine tr_ya2xa(ya,xa)
+    implicit none
+    complex(rp), intent(in ) :: ya(mz,nyA,nkx)
+    complex(rp), intent(out) :: xa(nxh,nzA,nyA)
+#if defined(_USE_CUDECOMP)
+    integer :: istat
+    if(.not.tr_split) then
+      !$acc host_data use_device(xa,ya,work)
+      istat = cudecompTransposeYToX(ch,gd_a,ya,xa,work,CUDECOMP_DOUBLE_COMPLEX,stream=istream)
+      !$acc end host_data
+      call cud_check(istat,'YToX')
+      return
+    end if
+#endif
+    call tra_y2x_send(ya)
+    call tra_y2x_recv(xa,nxh)
+  end subroutine tr_ya2xa
+  !
+  subroutine tr_yb2zb(yb,zb)
+    implicit none
+    complex(rp), intent(in ) :: yb(nz,nyA,nkx)
+    complex(rp), intent(out) :: zb(nkx,nkz,ny)
+#if defined(_USE_CUDECOMP)
+    integer :: istat
+    if(.not.tr_split) then
+      !$acc host_data use_device(yb,zb,work)
+      istat = cudecompTransposeYToZ(ch,gd_b,yb,zb,work,CUDECOMP_DOUBLE_COMPLEX,stream=istream)
+      !$acc end host_data
+      call cud_check(istat,'YToZ')
+      return
+    end if
+#endif
+    call trb_y2z_send(yb,nz)
+    call trb_y2z_recv(zb)
+  end subroutine tr_yb2zb
+  !
+  subroutine tr_zb2yb(zb,yb)
+    implicit none
+    complex(rp), intent(in ) :: zb(nkx,nkz,ny)
+    complex(rp), intent(out) :: yb(nz,nyA,nkx)
+#if defined(_USE_CUDECOMP)
+    integer :: istat
+    if(.not.tr_split) then
+      !$acc host_data use_device(yb,zb,work)
+      istat = cudecompTransposeZToY(ch,gd_b,zb,yb,work,CUDECOMP_DOUBLE_COMPLEX,stream=istream)
+      !$acc end host_data
+      call cud_check(istat,'ZToY')
+      return
+    end if
+#endif
+    call trb_z2y_send(zb)
+    call trb_z2y_recv(yb,nz)
+  end subroutine tr_zb2yb
+  !
+  ! ---- grid A, x-pencil -> y-pencil -------------------------------------------
+  !
+  subroutine tra_x2y_send(xa,ldx,sc)
+    implicit none
+    integer , intent(in) :: ldx
+    complex(rp), intent(in) :: xa(ldx,nzA,nyA)
+    real(rp), intent(in) :: sc
     integer :: i,j,k,p
 #if defined(_USE_CUDECOMP)
     integer :: istat
@@ -478,19 +601,18 @@ contains
     select case(tlib)
 #if defined(_USE_CUDECOMP)
     case(TL_CUDECOMP)
-      if(tr_single) then
-        call to_sp(size(xa),xa,cw4a)
-        !$acc host_data use_device(cw4a,cw4b,work4)
-        istat = cudecompTransposeXToY(ch,gd_a,cw4a,cw4b,work4,CUDECOMP_FLOAT_COMPLEX,stream=istream)
-        !$acc end host_data
-        call cud_check(istat,'XToY')
-        call to_dp(size(ya),cw4b,ya)
-      else
-        !$acc host_data use_device(xa,ya,work)
-        istat = cudecompTransposeXToY(ch,gd_a,xa,ya,work,CUDECOMP_DOUBLE_COMPLEX,stream=istream)
-        !$acc end host_data
-        call cud_check(istat,'XToY')
-      end if
+      !$acc parallel loop collapse(3) default(present) async(1)
+      do k=1,nyA
+        do j=1,nzA
+          do i=1,nxh
+            cw4a(i+nxh*((j-1)+nzA*(k-1))) = cmplx(sc*xa(i,j,k),kind=sp)
+          end do
+        end do
+      end do
+      !$acc host_data use_device(cw4a,cw4b,work4)
+      istat = cudecompTransposeXToY(ch,gd_a,cw4a,cw4b,work4,CUDECOMP_FLOAT_COMPLEX,stream=istream)
+      !$acc end host_data
+      call cud_check(istat,'XToY')
 #endif
 #if defined(_USE_DIEZDECOMP)
     case(TL_DIEZ)
@@ -499,11 +621,63 @@ contains
         do k=1,nyA
           do j=1,nzA
             do i=1,nxh
-              dz_in4(i-1+nxh*(j-1+nzA*(k-1))) = cmplx(xa(i,j,k),kind=sp)
+              dz_in4(i-1+nxh*(j-1+nzA*(k-1))) = cmplx(sc*xa(i,j,k),kind=sp)
             end do
           end do
         end do
         call diezdecomp_transp_execute_generic_nobuf(dz_tr(1),dz_in8,dz_out8)
+      else
+        !$acc parallel loop collapse(3) default(present) async(1)
+        do k=1,nyA
+          do j=1,nzA
+            do i=1,nxh
+              dz_in(i-1+nxh*(j-1+nzA*(k-1)))     = real(sc*xa(i,j,k),rp)
+              dz_in(i-1+nxh*(j-1+nzA*(k-1+nyA))) = aimag(sc*xa(i,j,k))
+            end do
+          end do
+        end do
+        call diezdecomp_transp_execute_generic_nobuf(dz_tr(1),dz_in,dz_out)
+      end if
+#endif
+    case default
+      if(tr_single) then
+        !$acc parallel loop collapse(3) default(present) private(p) async(1)
+        do k=1,nyA
+          do j=1,nzA
+            do i=1,nxh
+              p = own_kx(i)
+              sbuf4(sd_xy(p)+1+(i-kxlo_r(p))+nkx_r(p)*((j-1)+nzA*(k-1))) = cmplx(sc*xa(i,j,k),kind=sp)
+            end do
+          end do
+        end do
+        call alltoallv4(sbuf4,sc_xy,sd_xy,rbuf4,rc_xy,rd_xy,comm_row)
+      else
+        !$acc parallel loop collapse(3) default(present) private(p) async(1)
+        do k=1,nyA
+          do j=1,nzA
+            do i=1,nxh
+              p = own_kx(i)
+              sbuf(sd_xy(p)+1+(i-kxlo_r(p))+nkx_r(p)*((j-1)+nzA*(k-1))) = sc*xa(i,j,k)
+            end do
+          end do
+        end do
+        call alltoallv(sbuf,sc_xy,sd_xy,rbuf,rc_xy,rd_xy,comm_row)
+      end if
+    end select
+  end subroutine tra_x2y_send
+  !
+  subroutine tra_x2y_recv(ya)
+    implicit none
+    complex(rp), intent(out) :: ya(mz,nyA,nkx)
+    integer :: i,j,k,p
+    select case(tlib)
+#if defined(_USE_CUDECOMP)
+    case(TL_CUDECOMP)
+      call to_dp(size(ya),cw4b,ya)
+#endif
+#if defined(_USE_DIEZDECOMP)
+    case(TL_DIEZ)
+      if(tr_single) then
         !$acc parallel loop collapse(3) default(present) async(1)
         do i=1,nkx
           do k=1,nyA
@@ -513,16 +687,6 @@ contains
           end do
         end do
       else
-        !$acc parallel loop collapse(3) default(present) async(1)
-        do k=1,nyA
-          do j=1,nzA
-            do i=1,nxh
-              dz_in(i-1+nxh*(j-1+nzA*(k-1)))     = real(xa(i,j,k),rp)
-              dz_in(i-1+nxh*(j-1+nzA*(k-1+nyA))) = aimag(xa(i,j,k))
-            end do
-          end do
-        end do
-        call diezdecomp_transp_execute_generic_nobuf(dz_tr(1),dz_in,dz_out)
         !$acc parallel loop collapse(3) default(present) async(1)
         do i=1,nkx
           do k=1,nyA
@@ -536,16 +700,6 @@ contains
     case default
       if(tr_single) then
         !$acc parallel loop collapse(3) default(present) private(p) async(1)
-        do k=1,nyA
-          do j=1,nzA
-            do i=1,nxh
-              p = own_kx(i)
-              sbuf4(sd_xy(p)+1+(i-kxlo_r(p))+nkx_r(p)*((j-1)+nzA*(k-1))) = cmplx(xa(i,j,k),kind=sp)
-            end do
-          end do
-        end do
-        call alltoallv4(sbuf4,sc_xy,sd_xy,rbuf4,rc_xy,rd_xy,comm_row)
-        !$acc parallel loop collapse(3) default(present) private(p) async(1)
         do i=1,nkx
           do k=1,nyA
             do j=1,mz
@@ -555,16 +709,6 @@ contains
           end do
         end do
       else
-        !$acc parallel loop collapse(3) default(present) private(p) async(1)
-        do k=1,nyA
-          do j=1,nzA
-            do i=1,nxh
-              p = own_kx(i)
-              sbuf(sd_xy(p)+1+(i-kxlo_r(p))+nkx_r(p)*((j-1)+nzA*(k-1))) = xa(i,j,k)
-            end do
-          end do
-        end do
-        call alltoallv(sbuf,sc_xy,sd_xy,rbuf,rc_xy,rd_xy,comm_row)
         !$acc parallel loop collapse(3) default(present) private(p) async(1)
         do i=1,nkx
           do k=1,nyA
@@ -576,12 +720,13 @@ contains
         end do
       end if
     end select
-  end subroutine tr_xa2ya
+  end subroutine tra_x2y_recv
   !
-  subroutine tr_ya2xa(ya,xa)
+  ! ---- grid A, y-pencil -> x-pencil -------------------------------------------
+  !
+  subroutine tra_y2x_send(ya)
     implicit none
-    complex(rp), intent(in ) :: ya(mz,nyA,nkx)
-    complex(rp), intent(out) :: xa(nxh,nzA,nyA)
+    complex(rp), intent(in) :: ya(mz,nyA,nkx)
     integer :: i,j,k,p
 #if defined(_USE_CUDECOMP)
     integer :: istat
@@ -589,19 +734,11 @@ contains
     select case(tlib)
 #if defined(_USE_CUDECOMP)
     case(TL_CUDECOMP)
-      if(tr_single) then
-        call to_sp(size(ya),ya,cw4a)
-        !$acc host_data use_device(cw4a,cw4b,work4)
-        istat = cudecompTransposeYToX(ch,gd_a,cw4a,cw4b,work4,CUDECOMP_FLOAT_COMPLEX,stream=istream)
-        !$acc end host_data
-        call cud_check(istat,'YToX')
-        call to_dp(size(xa),cw4b,xa)
-      else
-        !$acc host_data use_device(xa,ya,work)
-        istat = cudecompTransposeYToX(ch,gd_a,ya,xa,work,CUDECOMP_DOUBLE_COMPLEX,stream=istream)
-        !$acc end host_data
-        call cud_check(istat,'YToX')
-      end if
+      call to_sp(size(ya),ya,cw4a)
+      !$acc host_data use_device(cw4a,cw4b,work4)
+      istat = cudecompTransposeYToX(ch,gd_a,cw4a,cw4b,work4,CUDECOMP_FLOAT_COMPLEX,stream=istream)
+      !$acc end host_data
+      call cud_check(istat,'YToX')
 #endif
 #if defined(_USE_DIEZDECOMP)
     case(TL_DIEZ)
@@ -615,14 +752,6 @@ contains
           end do
         end do
         call diezdecomp_transp_execute_generic_nobuf(dz_tr(2),dz_in8,dz_out8)
-        !$acc parallel loop collapse(3) default(present) async(1)
-        do k=1,nyA
-          do j=1,nzA
-            do i=1,nxh
-              xa(i,j,k) = cmplx(dz_out4(i-1+nxh*(j-1+nzA*(k-1))),kind=rp)
-            end do
-          end do
-        end do
       else
         !$acc parallel loop collapse(3) default(present) async(1)
         do i=1,nkx
@@ -634,14 +763,6 @@ contains
           end do
         end do
         call diezdecomp_transp_execute_generic_nobuf(dz_tr(2),dz_in,dz_out)
-        !$acc parallel loop collapse(3) default(present) async(1)
-        do k=1,nyA
-          do j=1,nzA
-            do i=1,nxh
-              xa(i,j,k) = cmplx(dz_out(i-1+nxh*(j-1+nzA*(k-1))),dz_out(i-1+nxh*(j-1+nzA*(k-1+nyA))),rp)
-            end do
-          end do
-        end do
       end if
 #endif
     case default
@@ -656,15 +777,6 @@ contains
           end do
         end do
         call alltoallv4(rbuf4,rc_xy,rd_xy,sbuf4,sc_xy,sd_xy,comm_row)
-        !$acc parallel loop collapse(3) default(present) private(p) async(1)
-        do k=1,nyA
-          do j=1,nzA
-            do i=1,nxh
-              p = own_kx(i)
-              xa(i,j,k) = cmplx(sbuf4(sd_xy(p)+1+(i-kxlo_r(p))+nkx_r(p)*((j-1)+nzA*(k-1))),kind=rp)
-            end do
-          end do
-        end do
       else
         !$acc parallel loop collapse(3) default(present) private(p) async(1)
         do i=1,nkx
@@ -676,56 +788,200 @@ contains
           end do
         end do
         call alltoallv(rbuf,rc_xy,rd_xy,sbuf,sc_xy,sd_xy,comm_row)
+      end if
+    end select
+  end subroutine tra_y2x_send
+  !
+  subroutine tra_y2x_recv(xa,ldx)
+    implicit none
+    integer , intent(in) :: ldx
+    complex(rp), intent(out) :: xa(ldx,nzA,nyA)
+    integer :: i,j,k,p
+    select case(tlib)
+#if defined(_USE_CUDECOMP)
+    case(TL_CUDECOMP)
+      !$acc parallel loop collapse(3) default(present) async(1)
+      do k=1,nyA
+        do j=1,nzA
+          do i=1,ldx
+            if(i <= nxh) then
+              xa(i,j,k) = cmplx(cw4b(i+nxh*((j-1)+nzA*(k-1))),kind=rp)
+            else
+              xa(i,j,k) = (0._rp,0._rp)
+            end if
+          end do
+        end do
+      end do
+#endif
+#if defined(_USE_DIEZDECOMP)
+    case(TL_DIEZ)
+      if(tr_single) then
+        !$acc parallel loop collapse(3) default(present) async(1)
+        do k=1,nyA
+          do j=1,nzA
+            do i=1,ldx
+              if(i <= nxh) then
+                xa(i,j,k) = cmplx(dz_out4(i-1+nxh*(j-1+nzA*(k-1))),kind=rp)
+              else
+                xa(i,j,k) = (0._rp,0._rp)
+              end if
+            end do
+          end do
+        end do
+      else
+        !$acc parallel loop collapse(3) default(present) async(1)
+        do k=1,nyA
+          do j=1,nzA
+            do i=1,ldx
+              if(i <= nxh) then
+                xa(i,j,k) = cmplx(dz_out(i-1+nxh*(j-1+nzA*(k-1))),dz_out(i-1+nxh*(j-1+nzA*(k-1+nyA))),rp)
+              else
+                xa(i,j,k) = (0._rp,0._rp)
+              end if
+            end do
+          end do
+        end do
+      end if
+#endif
+    case default
+      if(tr_single) then
         !$acc parallel loop collapse(3) default(present) private(p) async(1)
         do k=1,nyA
           do j=1,nzA
-            do i=1,nxh
-              p = own_kx(i)
-              xa(i,j,k) = sbuf(sd_xy(p)+1+(i-kxlo_r(p))+nkx_r(p)*((j-1)+nzA*(k-1)))
+            do i=1,ldx
+              if(i <= nxh) then
+                p = own_kx(i)
+                xa(i,j,k) = cmplx(sbuf4(sd_xy(p)+1+(i-kxlo_r(p))+nkx_r(p)*((j-1)+nzA*(k-1))),kind=rp)
+              else
+                xa(i,j,k) = (0._rp,0._rp)
+              end if
+            end do
+          end do
+        end do
+      else
+        !$acc parallel loop collapse(3) default(present) private(p) async(1)
+        do k=1,nyA
+          do j=1,nzA
+            do i=1,ldx
+              if(i <= nxh) then
+                p = own_kx(i)
+                xa(i,j,k) = sbuf(sd_xy(p)+1+(i-kxlo_r(p))+nkx_r(p)*((j-1)+nzA*(k-1)))
+              else
+                xa(i,j,k) = (0._rp,0._rp)
+              end if
             end do
           end do
         end do
       end if
     end select
-  end subroutine tr_ya2xa
+  end subroutine tra_y2x_recv
   !
-  subroutine tr_yb2zb(yb,zb)
+  ! ---- grid B, y-pencil -> z-pencil -------------------------------------------
+  !
+  subroutine trb_y2z_send(yb,ldz)
     implicit none
-    complex(rp), intent(in ) :: yb(nz,nyA,nkx)
-    complex(rp), intent(out) :: zb(nkx,nkz,ny)
-    integer :: i,j,k,p
+    integer , intent(in) :: ldz
+    complex(rp), intent(in) :: yb(ldz,nyA,nkx)
+    integer :: i,j,k,p,jj
+    complex(rp) :: val
 #if defined(_USE_CUDECOMP)
     integer :: istat
 #endif
     select case(tlib)
 #if defined(_USE_CUDECOMP)
     case(TL_CUDECOMP)
-      if(tr_single) then
-        call to_sp(size(yb),yb,cw4a)
-        !$acc host_data use_device(cw4a,cw4b,work4)
-        istat = cudecompTransposeYToZ(ch,gd_b,cw4a,cw4b,work4,CUDECOMP_FLOAT_COMPLEX,stream=istream)
-        !$acc end host_data
-        call cud_check(istat,'YToZ')
-        call to_dp(size(zb),cw4b,zb)
-      else
-        !$acc host_data use_device(yb,zb,work)
-        istat = cudecompTransposeYToZ(ch,gd_b,yb,zb,work,CUDECOMP_DOUBLE_COMPLEX,stream=istream)
-        !$acc end host_data
-        call cud_check(istat,'YToZ')
-      end if
+      !$acc parallel loop collapse(3) default(present) private(jj,val) async(1)
+      do i=1,nkx
+        do k=1,nyA
+          do j=1,nz
+            jj = zsrc(j,ldz,nz)
+            val = (0._rp,0._rp)
+            if(jj > 0) val = yb(jj,k,i)
+            cw4a(j+nz*((k-1)+nyA*(i-1))) = cmplx(val,kind=sp)
+          end do
+        end do
+      end do
+      !$acc host_data use_device(cw4a,cw4b,work4)
+      istat = cudecompTransposeYToZ(ch,gd_b,cw4a,cw4b,work4,CUDECOMP_FLOAT_COMPLEX,stream=istream)
+      !$acc end host_data
+      call cud_check(istat,'YToZ')
 #endif
 #if defined(_USE_DIEZDECOMP)
     case(TL_DIEZ)
       if(tr_single) then
-        !$acc parallel loop collapse(3) default(present) async(1)
+        !$acc parallel loop collapse(3) default(present) private(jj,val) async(1)
         do i=1,nkx
           do k=1,nyA
             do j=1,nz
-              dz_in4(j-1+nz*(k-1+nyA*(i-1))) = cmplx(yb(j,k,i),kind=sp)
+              jj = zsrc(j,ldz,nz)
+              val = (0._rp,0._rp)
+              if(jj > 0) val = yb(jj,k,i)
+              dz_in4(j-1+nz*(k-1+nyA*(i-1))) = cmplx(val,kind=sp)
             end do
           end do
         end do
         call diezdecomp_transp_execute_generic_nobuf(dz_tr(3),dz_in8,dz_out8)
+      else
+        !$acc parallel loop collapse(3) default(present) private(jj,val) async(1)
+        do i=1,nkx
+          do k=1,nyA
+            do j=1,nz
+              jj = zsrc(j,ldz,nz)
+              val = (0._rp,0._rp)
+              if(jj > 0) val = yb(jj,k,i)
+              dz_in(j-1+nz*(k-1+nyA*(i-1)))     = real(val,rp)
+              dz_in(j-1+nz*(k-1+nyA*(i-1+nkx))) = aimag(val)
+            end do
+          end do
+        end do
+        call diezdecomp_transp_execute_generic_nobuf(dz_tr(3),dz_in,dz_out)
+      end if
+#endif
+    case default
+      if(tr_single) then
+        !$acc parallel loop collapse(3) default(present) private(p,jj,val) async(1)
+        do i=1,nkx
+          do k=1,nyA
+            do j=1,nz
+              p = own_kz(j)
+              jj = zsrc(j,ldz,nz)
+              val = (0._rp,0._rp)
+              if(jj > 0) val = yb(jj,k,i)
+              sbuf4(sd_yz(p)+1+(i-1)+nkx*((j-kzlo_c(p))+nkz_c(p)*(k-1))) = cmplx(val,kind=sp)
+            end do
+          end do
+        end do
+        call alltoallv4(sbuf4,sc_yz,sd_yz,rbuf4,rc_yz,rd_yz,comm_col)
+      else
+        !$acc parallel loop collapse(3) default(present) private(p,jj,val) async(1)
+        do i=1,nkx
+          do k=1,nyA
+            do j=1,nz
+              p = own_kz(j)
+              jj = zsrc(j,ldz,nz)
+              val = (0._rp,0._rp)
+              if(jj > 0) val = yb(jj,k,i)
+              sbuf(sd_yz(p)+1+(i-1)+nkx*((j-kzlo_c(p))+nkz_c(p)*(k-1))) = val
+            end do
+          end do
+        end do
+        call alltoallv(sbuf,sc_yz,sd_yz,rbuf,rc_yz,rd_yz,comm_col)
+      end if
+    end select
+  end subroutine trb_y2z_send
+  !
+  subroutine trb_y2z_recv(zb)
+    implicit none
+    complex(rp), intent(out) :: zb(nkx,nkz,ny)
+    integer :: i,j,k,p
+    select case(tlib)
+#if defined(_USE_CUDECOMP)
+    case(TL_CUDECOMP)
+      call to_dp(size(zb),cw4b,zb)
+#endif
+#if defined(_USE_DIEZDECOMP)
+    case(TL_DIEZ)
+      if(tr_single) then
         !$acc parallel loop collapse(3) default(present) async(1)
         do k=1,ny
           do j=1,nkz
@@ -735,16 +991,6 @@ contains
           end do
         end do
       else
-        !$acc parallel loop collapse(3) default(present) async(1)
-        do i=1,nkx
-          do k=1,nyA
-            do j=1,nz
-              dz_in(j-1+nz*(k-1+nyA*(i-1)))     = real(yb(j,k,i),rp)
-              dz_in(j-1+nz*(k-1+nyA*(i-1+nkx))) = aimag(yb(j,k,i))
-            end do
-          end do
-        end do
-        call diezdecomp_transp_execute_generic_nobuf(dz_tr(3),dz_in,dz_out)
         !$acc parallel loop collapse(3) default(present) async(1)
         do k=1,ny
           do j=1,nkz
@@ -758,16 +1004,6 @@ contains
     case default
       if(tr_single) then
         !$acc parallel loop collapse(3) default(present) private(p) async(1)
-        do i=1,nkx
-          do k=1,nyA
-            do j=1,nz
-              p = own_kz(j)
-              sbuf4(sd_yz(p)+1+(i-1)+nkx*((j-kzlo_c(p))+nkz_c(p)*(k-1))) = cmplx(yb(j,k,i),kind=sp)
-            end do
-          end do
-        end do
-        call alltoallv4(sbuf4,sc_yz,sd_yz,rbuf4,rc_yz,rd_yz,comm_col)
-        !$acc parallel loop collapse(3) default(present) private(p) async(1)
         do k=1,ny
           do j=1,nkz
             do i=1,nkx
@@ -777,16 +1013,6 @@ contains
           end do
         end do
       else
-        !$acc parallel loop collapse(3) default(present) private(p) async(1)
-        do i=1,nkx
-          do k=1,nyA
-            do j=1,nz
-              p = own_kz(j)
-              sbuf(sd_yz(p)+1+(i-1)+nkx*((j-kzlo_c(p))+nkz_c(p)*(k-1))) = yb(j,k,i)
-            end do
-          end do
-        end do
-        call alltoallv(sbuf,sc_yz,sd_yz,rbuf,rc_yz,rd_yz,comm_col)
         !$acc parallel loop collapse(3) default(present) private(p) async(1)
         do k=1,ny
           do j=1,nkz
@@ -798,12 +1024,13 @@ contains
         end do
       end if
     end select
-  end subroutine tr_yb2zb
+  end subroutine trb_y2z_recv
   !
-  subroutine tr_zb2yb(zb,yb)
+  ! ---- grid B, z-pencil -> y-pencil -------------------------------------------
+  !
+  subroutine trb_z2y_send(zb)
     implicit none
-    complex(rp), intent(in ) :: zb(nkx,nkz,ny)
-    complex(rp), intent(out) :: yb(nz,nyA,nkx)
+    complex(rp), intent(in) :: zb(nkx,nkz,ny)
     integer :: i,j,k,p
 #if defined(_USE_CUDECOMP)
     integer :: istat
@@ -811,19 +1038,11 @@ contains
     select case(tlib)
 #if defined(_USE_CUDECOMP)
     case(TL_CUDECOMP)
-      if(tr_single) then
-        call to_sp(size(zb),zb,cw4a)
-        !$acc host_data use_device(cw4a,cw4b,work4)
-        istat = cudecompTransposeZToY(ch,gd_b,cw4a,cw4b,work4,CUDECOMP_FLOAT_COMPLEX,stream=istream)
-        !$acc end host_data
-        call cud_check(istat,'ZToY')
-        call to_dp(size(yb),cw4b,yb)
-      else
-        !$acc host_data use_device(yb,zb,work)
-        istat = cudecompTransposeZToY(ch,gd_b,zb,yb,work,CUDECOMP_DOUBLE_COMPLEX,stream=istream)
-        !$acc end host_data
-        call cud_check(istat,'ZToY')
-      end if
+      call to_sp(size(zb),zb,cw4a)
+      !$acc host_data use_device(cw4a,cw4b,work4)
+      istat = cudecompTransposeZToY(ch,gd_b,cw4a,cw4b,work4,CUDECOMP_FLOAT_COMPLEX,stream=istream)
+      !$acc end host_data
+      call cud_check(istat,'ZToY')
 #endif
 #if defined(_USE_DIEZDECOMP)
     case(TL_DIEZ)
@@ -837,14 +1056,6 @@ contains
           end do
         end do
         call diezdecomp_transp_execute_generic_nobuf(dz_tr(4),dz_in8,dz_out8)
-        !$acc parallel loop collapse(3) default(present) async(1)
-        do i=1,nkx
-          do k=1,nyA
-            do j=1,nz
-              yb(j,k,i) = cmplx(dz_out4(j-1+nz*(k-1+nyA*(i-1))),kind=rp)
-            end do
-          end do
-        end do
       else
         !$acc parallel loop collapse(3) default(present) async(1)
         do k=1,ny
@@ -856,14 +1067,6 @@ contains
           end do
         end do
         call diezdecomp_transp_execute_generic_nobuf(dz_tr(4),dz_in,dz_out)
-        !$acc parallel loop collapse(3) default(present) async(1)
-        do i=1,nkx
-          do k=1,nyA
-            do j=1,nz
-              yb(j,k,i) = cmplx(dz_out(j-1+nz*(k-1+nyA*(i-1))),dz_out(j-1+nz*(k-1+nyA*(i-1+nkx))),rp)
-            end do
-          end do
-        end do
       end if
 #endif
     case default
@@ -878,15 +1081,6 @@ contains
           end do
         end do
         call alltoallv4(rbuf4,rc_yz,rd_yz,sbuf4,sc_yz,sd_yz,comm_col)
-        !$acc parallel loop collapse(3) default(present) private(p) async(1)
-        do i=1,nkx
-          do k=1,nyA
-            do j=1,nz
-              p = own_kz(j)
-              yb(j,k,i) = cmplx(sbuf4(sd_yz(p)+1+(i-1)+nkx*((j-kzlo_c(p))+nkz_c(p)*(k-1))),kind=rp)
-            end do
-          end do
-        end do
       else
         !$acc parallel loop collapse(3) default(present) private(p) async(1)
         do k=1,ny
@@ -898,18 +1092,98 @@ contains
           end do
         end do
         call alltoallv(rbuf,rc_yz,rd_yz,sbuf,sc_yz,sd_yz,comm_col)
-        !$acc parallel loop collapse(3) default(present) private(p) async(1)
+      end if
+    end select
+  end subroutine trb_z2y_send
+  !
+  subroutine trb_z2y_recv(yb,ldz)
+    implicit none
+    integer , intent(in) :: ldz
+    complex(rp), intent(out) :: yb(ldz,nyA,nkx)
+    integer :: i,k,p,jj,j
+    select case(tlib)
+#if defined(_USE_CUDECOMP)
+    case(TL_CUDECOMP)
+      !$acc parallel loop collapse(3) default(present) private(j) async(1)
+      do i=1,nkx
+        do k=1,nyA
+          do jj=1,ldz
+            j = zmode(jj,ldz,nz)
+            if(j > 0) then
+              yb(jj,k,i) = cmplx(cw4b(j+nz*((k-1)+nyA*(i-1))),kind=rp)
+            else
+              yb(jj,k,i) = (0._rp,0._rp)
+            end if
+          end do
+        end do
+      end do
+#endif
+#if defined(_USE_DIEZDECOMP)
+    case(TL_DIEZ)
+      if(tr_single) then
+        !$acc parallel loop collapse(3) default(present) private(j) async(1)
         do i=1,nkx
           do k=1,nyA
-            do j=1,nz
-              p = own_kz(j)
-              yb(j,k,i) = sbuf(sd_yz(p)+1+(i-1)+nkx*((j-kzlo_c(p))+nkz_c(p)*(k-1)))
+            do jj=1,ldz
+              j = zmode(jj,ldz,nz)
+              if(j > 0) then
+                yb(jj,k,i) = cmplx(dz_out4(j-1+nz*(k-1+nyA*(i-1))),kind=rp)
+              else
+                yb(jj,k,i) = (0._rp,0._rp)
+              end if
+            end do
+          end do
+        end do
+      else
+        !$acc parallel loop collapse(3) default(present) private(j) async(1)
+        do i=1,nkx
+          do k=1,nyA
+            do jj=1,ldz
+              j = zmode(jj,ldz,nz)
+              if(j > 0) then
+                yb(jj,k,i) = cmplx(dz_out(j-1+nz*(k-1+nyA*(i-1))),dz_out(j-1+nz*(k-1+nyA*(i-1+nkx))),rp)
+              else
+                yb(jj,k,i) = (0._rp,0._rp)
+              end if
+            end do
+          end do
+        end do
+      end if
+#endif
+    case default
+      if(tr_single) then
+        !$acc parallel loop collapse(3) default(present) private(p,j) async(1)
+        do i=1,nkx
+          do k=1,nyA
+            do jj=1,ldz
+              j = zmode(jj,ldz,nz)
+              if(j > 0) then
+                p = own_kz(j)
+                yb(jj,k,i) = cmplx(sbuf4(sd_yz(p)+1+(i-1)+nkx*((j-kzlo_c(p))+nkz_c(p)*(k-1))),kind=rp)
+              else
+                yb(jj,k,i) = (0._rp,0._rp)
+              end if
+            end do
+          end do
+        end do
+      else
+        !$acc parallel loop collapse(3) default(present) private(p,j) async(1)
+        do i=1,nkx
+          do k=1,nyA
+            do jj=1,ldz
+              j = zmode(jj,ldz,nz)
+              if(j > 0) then
+                p = own_kz(j)
+                yb(jj,k,i) = sbuf(sd_yz(p)+1+(i-1)+nkx*((j-kzlo_c(p))+nkz_c(p)*(k-1)))
+              else
+                yb(jj,k,i) = (0._rp,0._rp)
+              end if
             end do
           end do
         end do
       end if
     end select
-  end subroutine tr_zb2yb
+  end subroutine trb_z2y_recv
   !
   subroutine alltoallv4(sb,sc,sd,rb,rc,rd,comm)
     implicit none

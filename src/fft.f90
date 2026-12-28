@@ -12,7 +12,8 @@ module mod_fft
   use, intrinsic :: iso_c_binding
   use mod_types
   use mod_param , only: nxh,nz,ny,mx,mz,abort_run,fft_2d
-  use mod_decomp, only: nzA,nyA,nkx,nkz,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb,p1,myid
+  use mod_decomp, only: nzA,nyA,nkx,nkz,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb,p1,myid,tr_split, &
+                        tra_x2y_send,tra_x2y_recv,tra_y2x_send,tra_y2x_recv,trb_y2z_send,trb_y2z_recv,trb_z2y_send,trb_z2y_recv
   use mod_timer , only: tic,toc,tm_fft,tm_tr
 #if defined(_OPENACC)
   use cufft
@@ -44,6 +45,16 @@ module mod_fft
   !   phys(mx,mz,nyA) <-> cxw(mx/2+1,mz,nyA) <-> ybw(nz,nyA,nxh)
   !
   logical :: use2d = .false.
+  !
+  ! fused (all transposes except cuDecomp in double precision, not with use2d): the truncation, zero
+  ! padding and scaling of the 3/2 rule are done in the pack/unpack loops of the transposes
+  ! (mod_decomp: tra_*, trb_*), and the x-pencil (xaw) and y-pencil (ybw) copies are not made:
+  !   forward : phys -> cxw (bufp) -> [pack: i <= nxh, *norm | exchange | unpack] -> yaw (bufp)
+  !             -> z-FFT in place -> [pack: truncation in z | exchange | unpack] -> fh
+  !   backward: the reverse, the unpacks zero-fill the padded modes
+  ! Two copy passes less per transform, and bufa is only the cuFFT work area (GPU) or not needed (CPU).
+  !
+  logical :: fused = .false.
 contains
   subroutine init_fft(phys)
     implicit none
@@ -57,6 +68,8 @@ contains
     na_ = max(int(nxh,i8)*nzA*nyA,int(nz,i8)*nyA*nkx)
     norm = 1._rp/(real(mx,rp)*real(mz,rp))
     use2d = fft_2d .and. p1 == 1 .and. nzA == mz .and. nkx == nxh
+    fused = tr_split .and. .not.use2d
+    if(fused) na_ = 1
     if(myid == 0 .and. fft_2d) then
       if(use2d) then
         write(*,'(a)') ' FFTs: batched 2D transforms in x and z (fft_2d, slabs in y)'
@@ -173,6 +186,20 @@ contains
     real(rp)   , intent(inout) :: phys(mx,nzA,nyA)
     complex(rp), intent(out)   :: fh(nkx,nkz,ny)
     call tic(tm_fft)
+    if(fused) then
+      call xfft_r2c(phys,bufp)                                      ! phys -> cxw
+      call tic(tm_tr)
+      call tra_x2y_send(bufp,mx/2+1,norm)                           ! cxw (i <= nxh, *norm) ->
+      call tra_x2y_recv(bufp)                                       !   -> yaw
+      call toc(tm_tr)
+      call zfft(bufp,.true.)                                        ! yaw, in place
+      call tic(tm_tr)
+      call trb_y2z_send(bufp,mz)                                    ! yaw (truncated in z) ->
+      call trb_y2z_recv(fh)                                         !   -> fh
+      call toc(tm_tr)
+      call toc(tm_fft)
+      return
+    end if
     if(use2d) then
       call fwd_xz(phys,bufp,bufa)                                   ! phys -> cxw -> ybw
     else
@@ -192,6 +219,20 @@ contains
     complex(rp), intent(in)  :: fh(nkx,nkz,ny)
     real(rp)   , intent(out) :: phys(mx,nzA,nyA)
     call tic(tm_fft)
+    if(fused) then
+      call tic(tm_tr)
+      call trb_z2y_send(fh)                                         ! fh ->
+      call trb_z2y_recv(bufp,mz)                                    !   -> yaw (zero padded in z)
+      call toc(tm_tr)
+      call zfft(bufp,.false.)                                       ! yaw, in place
+      call tic(tm_tr)
+      call tra_y2x_send(bufp)                                       ! yaw ->
+      call tra_y2x_recv(bufp,mx/2+1)                                !   -> cxw (zero padded in x)
+      call toc(tm_tr)
+      call xfft_c2r(bufp,phys)                                      ! cxw -> phys
+      call toc(tm_fft)
+      return
+    end if
     call tic(tm_tr); call tr_zb2yb(fh,bufa); call toc(tm_tr)     ! fh -> ybw
     if(use2d) then
       call bwd_zx(bufa,bufp,phys)                                   ! ybw -> cxw -> phys
@@ -388,4 +429,57 @@ contains
     call fftw_execute_dft_c2r(plan_xb,cxw,phys)
 #endif
   end subroutine bwd_x
+  !
+  ! the FFTs alone (fused path)
+  !
+  subroutine xfft_r2c(phys,cxw)
+    implicit none
+    real(rp)   , intent(inout) :: phys(mx,nzA,nyA)
+    complex(rp), intent(inout) :: cxw(mx/2+1,nzA,nyA)
+#if defined(_OPENACC)
+    integer :: istat
+    !$acc host_data use_device(phys,cxw)
+    istat = cufftExecD2Z(plan_xf,phys,cxw)
+    !$acc end host_data
+#else
+    call fftw_execute_dft_r2c(plan_xf,phys,cxw)
+#endif
+  end subroutine xfft_r2c
+  !
+  subroutine xfft_c2r(cxw,phys)
+    implicit none
+    complex(rp), intent(inout) :: cxw(mx/2+1,nzA,nyA)
+    real(rp)   , intent(out)   :: phys(mx,nzA,nyA)
+#if defined(_OPENACC)
+    integer :: istat
+    !$acc host_data use_device(phys,cxw)
+    istat = cufftExecZ2D(plan_xb,cxw,phys)
+    !$acc end host_data
+#else
+    call fftw_execute_dft_c2r(plan_xb,cxw,phys)
+#endif
+  end subroutine xfft_c2r
+  !
+  subroutine zfft(yaw,forward)
+    ! z-FFT in place, forward or backward
+    implicit none
+    complex(rp), intent(inout) :: yaw(mz,nyA,nkx)
+    logical, intent(in) :: forward
+#if defined(_OPENACC)
+    integer :: istat
+    !$acc host_data use_device(yaw)
+    if(forward) then
+      istat = cufftExecZ2Z(plan_z,yaw,yaw,CUFFT_FORWARD)
+    else
+      istat = cufftExecZ2Z(plan_z,yaw,yaw,CUFFT_INVERSE)
+    end if
+    !$acc end host_data
+#else
+    if(forward) then
+      call fftw_execute_dft(plan_zf,yaw,yaw)
+    else
+      call fftw_execute_dft(plan_zb,yaw,yaw)
+    end if
+#endif
+  end subroutine zfft
 end module mod_fft

@@ -26,7 +26,7 @@ tests/mms_run.sh run 129 0.002 re=1000 nscal=2 scal_form=skew scal_theta=0.5 bc1
 `mms_run.sh TEST NY DT key=value...` writes `input.nml` and runs `build/mms` (`NP=` ranks, `pdims=`). Keys: `re`,
 `nl_form`, `visc_theta`, `ns_method`, `fd_order`, `grid_alpha`, `nx`, `nz`, `tend`, `nscal`, `scal_form`,
 `scal_theta`, `bc1`/`bc2` (wall conditions of scalars 1 and 2: DD, DN, ND, NN), `ri` (scalar 1; scalar 2 has 0.5),
-`rk` (`rk_stages`), `lu` (`pres_lu_stored`, default `.true.`).
+`rk` (`rk_stages`), `lu` (`pres_lu_stored`, default `.true.`), `hl` (`helm_lu_stored`, default `.false.`).
 All runs use `forcing = 'cpg'` with `dpdx = 0` (the forcing contains the mean pressure gradient).
 
 ## Results (laptop CPU, tanh grid α = 3, nx = nz = 16)
