@@ -109,6 +109,13 @@ take 8 bytes more per grid point, for all orders (`nbw` = 5).
   them and one copy. The results agree with the 1D path to round-off (CPU test). It is off by default because it
   has not been run on a GPU: check it once with `examples/ts_wave`, then compare the time per step with
   `timing = .true.`.
+- **`cudecomp_xpad = .true.`** (default; cuDecomp with `transpose_prec = 'double'`, not with `fft_2d`): the
+  transposes between the x-FFT and the z-FFT read and write the x-FFT array directly, with the modes
+  nx/2+1..3nx/4+1 passed to cuDecomp as padding. This removes one copy of the x-pencil data per transform in each
+  direction; the scaling 1/(mx mz) moves to the copy after the z-FFT and the padding modes are set to zero before
+  every backward x-FFT. The memory is unchanged. The results agree with `cudecomp_xpad = .false.` (the previous
+  path) to round-off (CPU emulation: 2e-16 .. 1e-15 after 12 steps). Check it and measure the gain with
+  `examples/arrhenius_xpad_check.sh`; the cuDecomp build needs the padding arguments of its transposes.
 - **Slab decompositions** (one of `p1`, `p2` equal to 1) halve the communication: one of the two transposes of
   every FFT becomes a local copy. That copy is done without MPI by cuDecomp and diezDecomp, and through
   MPI_Alltoallv on a one-rank communicator by `'mpi'`.

@@ -12,7 +12,7 @@ module mod_fft
   use, intrinsic :: iso_c_binding
   use mod_types
   use mod_param , only: nxh,nz,ny,mx,mz,abort_run,fft_2d
-  use mod_decomp, only: nzA,nyA,nkx,nkz,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb,p1,myid
+  use mod_decomp, only: nzA,nyA,nkx,nkz,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb,tr_cx2ya,tr_ya2cx,tr_xpad,p1,myid
   use mod_timer , only: tic,toc,tm_fft,tm_tr
 #if defined(_OPENACC)
   use cufft
@@ -29,6 +29,9 @@ module mod_fft
   !   bufp: cxw(mx/2+1,nzA,nyA) (x-FFT, spectral side)  and  yaw(mz,nyA,nkx) (z-FFT)
   !   bufa: xaw(nxh,nzA,nyA)    (x-pencil, grid A)       and  ybw(nz,nyA,nkx) (y-pencil, grid B)
   ! On GPUs bufa is also the work area of all cuFFT plans: it is idle during every cuFFT call.
+  ! With xpad (cuDecomp in double precision) the x-transposes read/write cxw directly and the stages are
+  !   bufp: cxw (x-FFT) and ybw (y-pencil, grid B); also the work area of the z-FFT plan
+  !   bufa: yaw (z-FFT);                             also the work area of the x-FFT plans
   !
   complex(rp), allocatable :: bufp(:),bufa(:)
 #if defined(_OPENACC)
@@ -44,6 +47,7 @@ module mod_fft
   !   phys(mx,mz,nyA) <-> cxw(mx/2+1,mz,nyA) <-> ybw(nz,nyA,nxh)
   !
   logical :: use2d = .false.
+  logical :: xpad = .false.     ! padded x-transposes (tr_cx2ya, tr_ya2cx)
 contains
   subroutine init_fft(phys)
     implicit none
@@ -57,6 +61,12 @@ contains
     na_ = max(int(nxh,i8)*nzA*nyA,int(nz,i8)*nyA*nkx)
     norm = 1._rp/(real(mx,rp)*real(mz,rp))
     use2d = fft_2d .and. p1 == 1 .and. nzA == mz .and. nkx == nxh
+    xpad = tr_xpad .and. .not.use2d
+    if(xpad) then
+      np_ = max(int(mx/2+1,i8)*nzA*nyA,int(nz,i8)*nyA*nkx)
+      na_ = int(mz,i8)*nyA*nkx
+      if(myid == 0) write(*,'(a)') ' FFTs: x-transposes read/write the x-FFT arrays directly (cudecomp_xpad)'
+    end if
     if(myid == 0 .and. fft_2d) then
       if(use2d) then
         write(*,'(a)') ' FFTs: batched 2D transforms in x and z (fft_2d, slabs in y)'
@@ -98,17 +108,26 @@ contains
       istat = cufftMakePlanMany(plan_z ,1,[mz],[mz],1,mz,[mz],1,mz,CUFFT_Z2Z,nyA*nkx,ws(3))
       if(istat /= CUFFT_SUCCESS) call abort_run('cuFFT plan (z)')
     end if
-    na_ = max(na_,(maxval(ws)+15)/16)
+    if(xpad) then
+      na_ = max(na_,(max(ws(1),ws(2))+15)/16)
+      np_ = max(np_,(ws(3)+15)/16)
+    else
+      na_ = max(na_,(maxval(ws)+15)/16)
+    end if
 #endif
 #endif
     allocate(bufp(np_),bufa(na_))
     !$acc enter data create(bufp,bufa)
 #if defined(_OPENACC)
 #if !defined(_CUFFT_AUTO_WORK)
-    !$acc host_data use_device(bufa)
+    !$acc host_data use_device(bufp,bufa)
     istat = cufftSetWorkArea(plan_xf,bufa)
     istat = istat + cufftSetWorkArea(plan_xb,bufa)
-    if(.not.use2d) istat = istat + cufftSetWorkArea(plan_z ,bufa)
+    if(xpad) then
+      istat = istat + cufftSetWorkArea(plan_z ,bufp)
+    else if(.not.use2d) then
+      istat = istat + cufftSetWorkArea(plan_z ,bufa)
+    end if
     !$acc end host_data
     if(istat /= CUFFT_SUCCESS) call abort_run('cufftSetWorkArea failed')
 #endif
@@ -175,10 +194,17 @@ contains
     call tic(tm_fft)
     if(use2d) then
       call fwd_xz(phys,bufp,bufa)                                   ! phys -> cxw -> ybw
+    else if(xpad) then
+      call fwd_x_only(phys,bufp)                                    ! phys -> cxw
+      call tic(tm_tr); call tr_cx2ya(bufp,bufa); call toc(tm_tr)   ! cxw -> yaw
+      call fwd_z(bufa,bufp,norm)                                    ! yaw -> ybw (scaled)
+      call tic(tm_tr); call tr_yb2zb(bufp,fh); call toc(tm_tr)     ! ybw -> fh
+      call toc(tm_fft)
+      return
     else
       call fwd_x(phys,bufp,bufa)                                    ! phys -> cxw -> xaw
       call tic(tm_tr); call tr_xa2ya(bufa,bufp); call toc(tm_tr)   ! xaw -> yaw
-      call fwd_z(bufp,bufa)                                         ! yaw -> ybw
+      call fwd_z(bufp,bufa,1._rp)                                   ! yaw -> ybw
     end if
     call tic(tm_tr); call tr_yb2zb(bufa,fh); call toc(tm_tr)     ! ybw -> fh
     call toc(tm_fft)
@@ -192,6 +218,15 @@ contains
     complex(rp), intent(in)  :: fh(nkx,nkz,ny)
     real(rp)   , intent(out) :: phys(mx,nzA,nyA)
     call tic(tm_fft)
+    if(xpad) then
+      call tic(tm_tr); call tr_zb2yb(fh,bufp); call toc(tm_tr)   ! fh -> ybw
+      call bwd_z(bufp,bufa)                                         ! ybw -> yaw
+      call zero_xpad(bufp)                                          ! cxw: modes nxh+1..mx/2+1 = 0
+      call tic(tm_tr); call tr_ya2cx(bufa,bufp); call toc(tm_tr)   ! yaw -> cxw
+      call bwd_x_only(bufp,phys)                                    ! cxw -> phys
+      call toc(tm_fft)
+      return
+    end if
     call tic(tm_tr); call tr_zb2yb(fh,bufa); call toc(tm_tr)     ! fh -> ybw
     if(use2d) then
       call bwd_zx(bufa,bufp,phys)                                   ! ybw -> cxw -> phys
@@ -295,10 +330,12 @@ contains
     end do
   end subroutine fwd_x
   !
-  subroutine fwd_z(yaw,ybw)
+  subroutine fwd_z(yaw,ybw,s)
+    ! z-FFT and truncation in z; s scales the result (1 when the x-FFT has already scaled)
     implicit none
     complex(rp), intent(inout) :: yaw(mz,nyA,nkx)
     complex(rp), intent(out)   :: ybw(nz,nyA,nkx)
+    real(rp)   , intent(in)    :: s
     integer :: i,j,k,nzh,off
 #if defined(_OPENACC)
     integer :: istat
@@ -315,11 +352,11 @@ contains
       do k=1,nyA
         do j=1,nz
           if(j <= nzh) then
-            ybw(j,k,i) = yaw(j,k,i)
+            ybw(j,k,i) = yaw(j,k,i)*s
           else if(j == nzh+1) then
             ybw(j,k,i) = (0._rp,0._rp)
           else
-            ybw(j,k,i) = yaw(j+off,k,i)
+            ybw(j,k,i) = yaw(j+off,k,i)*s
           end if
         end do
       end do
@@ -388,4 +425,49 @@ contains
     call fftw_execute_dft_c2r(plan_xb,cxw,phys)
 #endif
   end subroutine bwd_x
+  !
+  subroutine fwd_x_only(phys,cxw)
+    ! x-FFT without the truncation copy (xpad); the scaling is done in fwd_z
+    implicit none
+    real(rp)   , intent(inout) :: phys(mx,nzA,nyA)
+    complex(rp), intent(inout) :: cxw(mx/2+1,nzA,nyA)
+#if defined(_OPENACC)
+    integer :: istat
+    !$acc host_data use_device(phys,cxw)
+    istat = cufftExecD2Z(plan_xf,phys,cxw)
+    !$acc end host_data
+#else
+    call fftw_execute_dft_r2c(plan_xf,phys,cxw)
+#endif
+  end subroutine fwd_x_only
+  !
+  subroutine zero_xpad(cxw)
+    ! zero padding in x of the x-FFT input (xpad): the c2r transform overwrites its input every time
+    implicit none
+    complex(rp), intent(inout) :: cxw(mx/2+1,nzA,nyA)
+    integer :: i,j,k
+    !$acc parallel loop collapse(3) default(present) async(1)
+    do k=1,nyA
+      do j=1,nzA
+        do i=nxh+1,mx/2+1
+          cxw(i,j,k) = (0._rp,0._rp)
+        end do
+      end do
+    end do
+  end subroutine zero_xpad
+  !
+  subroutine bwd_x_only(cxw,phys)
+    ! x-FFT (c2r) of cxw, which already holds the zero-padded modes (xpad)
+    implicit none
+    complex(rp), intent(inout) :: cxw(mx/2+1,nzA,nyA)
+    real(rp)   , intent(out)   :: phys(mx,nzA,nyA)
+#if defined(_OPENACC)
+    integer :: istat
+    !$acc host_data use_device(phys,cxw)
+    istat = cufftExecZ2D(plan_xb,cxw,phys)
+    !$acc end host_data
+#else
+    call fftw_execute_dft_c2r(plan_xb,cxw,phys)
+#endif
+  end subroutine bwd_x_only
 end module mod_fft

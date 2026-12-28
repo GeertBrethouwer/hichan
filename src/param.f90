@@ -106,6 +106,8 @@ module mod_param
                                                  ! (rounded to single precision; computation stays double)
   integer :: cudecomp_t_backend = 0        ! 0 -> autotune, otherwise CUDECOMP_TRANSPOSE_COMM_* value
   logical :: cudecomp_enable_nccl = .true., cudecomp_enable_nvshmem = .false.
+  logical :: cudecomp_xpad = .true.        ! cuDecomp in double precision: the x-transposes read/write the x-FFT
+                                           ! array directly (padding argument) instead of a truncated copy of it
   logical :: fft_2d = .false.              ! slabs in y (p1 = 1): one batched 2D FFT in x and z instead of two
                                            ! 1D FFTs and the local transpose between them
   !
@@ -151,7 +153,7 @@ contains
     namelist /scalars/ nscal,pr,scal_theta,sbc_bot,sbc_top,sval_bot,sval_top,ssrc_const,ssrc_u,sinit,scal_form
     namelist /buoyancy/ gravity,ri
     namelist /parallel/ pdims,transpose_lib,transpose_prec,cudecomp_t_backend,cudecomp_enable_nccl,cudecomp_enable_nvshmem, &
-                        fft_2d
+                        cudecomp_xpad,fft_2d
     !
     ! the input file: the first command-line argument (e.g. hichan input_test.nml), else input.nml
     infile = 'input.nml'
