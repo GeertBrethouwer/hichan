@@ -13,7 +13,8 @@
 #           'max rel diff = ...'   they differ (max |new - ref| / max |ref| over the file): round-off level
 #                       (1e-16 .. 1e-13) is expected only if the GPU compiler contracted the new loops
 #                       differently; anything larger is an error
-#   s/step  time per step of the reference and of the new build; for the helm_lu_stored cases also the
+#   s/step  median time per step of the reference and of the new build (one slow step, such as the final
+#           restart write through a busy file system, does not count); for the helm_lu_stored cases also the
 #           time of the velocity solve (line 'velocity solve' of the timing report)
 #
 #SBATCH -J hichan_check
@@ -59,7 +60,7 @@ fi
 #   run_case NAME NTASKS "PDIMS" LIB PREC NS THETA HELM
 #   HELM: '' (not set: the reference does not know helm_lu_stored), .false. or .true. (new build only)
 SUMMARY=$RUNDIR/summary.txt
-printf "%-22s %-5s %-38s %10s %10s %s\n" case GPUs result "ref s/st" "new s/st" "velocity solve ref/new (s)" > $SUMMARY
+printf "%-22s %-5s %-38s %10s %10s %s\n" case GPUs result "ref median" "new median" "velocity solve ref/new (s)" > $SUMMARY
 write_input() {  # dir pdims lib prec ns theta helm
   local helm=""
   [ -n "$7" ] && helm=", helm_lu_stored = $7"
@@ -87,7 +88,8 @@ compare() {  # file_ref file_new
     awk '{d = $1 - $2; if (d < 0) d = -d; if (d > m) m = d; a = ($1 < 0) ? -$1 : $1; if (a > M) M = a}
          END {if (M > 0) printf "max rel diff = %.2e\n", m / M; else print "differ"}'
 }
-tstep() { grep "time per time step" $1/out.txt 2>/dev/null | awk '{print ($NF == "s") ? $(NF-1) : $NF}'; }
+# median time per step of the slowest rank (timing report): not affected by one slow step, e.g. the restart write
+tstep() { grep "min / median / mean / max" $1/out.txt 2>/dev/null | head -1 | awk '{print $(NF-2)}'; }
 tvel()  { grep "velocity solve" $1/out.txt 2>/dev/null | head -1 | awk '{print $9}'; }   # mean over the ranks
 run_case() {
   local name=$1 np=$2 pd=$3 lib=$4 prec=$5 ns=$6 th=$7 helm=$8
