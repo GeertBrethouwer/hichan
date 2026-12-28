@@ -30,7 +30,7 @@ module mod_decomp
   use mpi
   use mod_types
   use mod_param, only: nxh,mx,mz,nz,ny,pdims,abort_run,transpose_lib,transpose_prec, &
-                       cudecomp_t_backend,cudecomp_enable_nccl,cudecomp_enable_nvshmem
+                       cudecomp_t_backend,cudecomp_enable_nccl,cudecomp_enable_nvshmem,cudecomp_xpad
 #if defined(_OPENACC)
   use openacc
 #endif
@@ -44,13 +44,14 @@ module mod_decomp
 #endif
   implicit none
   private
-  public :: init_decomp,finalize_decomp,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb
+  public :: init_decomp,finalize_decomp,tr_xa2ya,tr_ya2xa,tr_yb2zb,tr_zb2yb,tr_cx2ya,tr_ya2cx
   integer, public :: myid,nproc,p1,p2,cx1,cx2
   integer, public :: zA_lo,nzA,yA_lo,nyA,kx_lo,nkx,kz_lo,nkz
   integer(i8), public :: tr_work_bytes = 0      ! memory of the transpose buffers / workspace (this rank)
   integer, parameter :: TL_MPI = 1, TL_CUDECOMP = 2, TL_DIEZ = 3
   integer :: tlib = TL_MPI
   logical, public :: tr_single = .false.        ! transposes in single precision
+  logical, public :: tr_xpad = .false.          ! tr_cx2ya/tr_ya2cx available (cuDecomp, double precision)
 #if defined(_OPENACC)
   integer(acc_handle_kind), public :: istream
 #endif
@@ -440,6 +441,7 @@ contains
       istat = cudecompMalloc(ch,gd_a,work_d,wsize)
       call acc_map_data(work,work_d,wsize*16_i8)
       tr_work_bytes = 16_i8*wsize
+      tr_xpad = cudecomp_xpad
     end if
   end subroutine init_cudecomp
 #endif
@@ -688,6 +690,46 @@ contains
       end if
     end select
   end subroutine tr_ya2xa
+  !
+  subroutine tr_cx2ya(cx,ya)
+    !
+    ! as tr_xa2ya, but reads the first nxh modes of the x-FFT output cx directly: the modes nxh+1..mx/2+1
+    ! are padding for cuDecomp (only with tr_xpad: cuDecomp, double precision)
+    !
+    implicit none
+    complex(rp), intent(in ) :: cx(mx/2+1,nzA,nyA)
+    complex(rp), intent(out) :: ya(mz,nyA,nkx)
+#if defined(_USE_CUDECOMP)
+    integer :: istat
+    !$acc host_data use_device(cx,ya,work)
+    istat = cudecompTransposeXToY(ch,gd_a,cx,ya,work,CUDECOMP_DOUBLE_COMPLEX, &
+                                  input_padding=[mx/2+1-nxh,0,0],stream=istream)
+    !$acc end host_data
+    call cud_check(istat,'XToY (padded)')
+#else
+    call abort_run('tr_cx2ya needs cuDecomp')
+#endif
+  end subroutine tr_cx2ya
+  !
+  subroutine tr_ya2cx(ya,cx)
+    !
+    ! as tr_ya2xa, but writes the nxh modes into the x-FFT input cx directly; the modes nxh+1..mx/2+1
+    ! (padding for cuDecomp) are not touched and must be set by the caller
+    !
+    implicit none
+    complex(rp), intent(in )   :: ya(mz,nyA,nkx)
+    complex(rp), intent(inout) :: cx(mx/2+1,nzA,nyA)
+#if defined(_USE_CUDECOMP)
+    integer :: istat
+    !$acc host_data use_device(cx,ya,work)
+    istat = cudecompTransposeYToX(ch,gd_a,ya,cx,work,CUDECOMP_DOUBLE_COMPLEX, &
+                                  output_padding=[mx/2+1-nxh,0,0],stream=istream)
+    !$acc end host_data
+    call cud_check(istat,'YToX (padded)')
+#else
+    call abort_run('tr_ya2cx needs cuDecomp')
+#endif
+  end subroutine tr_ya2cx
   !
   subroutine tr_yb2zb(yb,zb)
     implicit none
