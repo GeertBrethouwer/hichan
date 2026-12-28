@@ -82,12 +82,10 @@ run_one() {  # dir exe ntasks
 compare() {  # file_ref file_new
   if [ ! -s $1 ] || [ ! -s $2 ]; then echo "no restart file"; return; fi
   if cmp -s $1 $2; then echo "bitwise"; return; fi
-  python3 - $1 $2 <<'PY' 2>/dev/null || echo "differ (python3/numpy not available for the size)"
-import sys, numpy as np
-a = np.fromfile(sys.argv[1], dtype=np.float64); b = np.fromfile(sys.argv[2], dtype=np.float64)
-n = min(a.size, b.size)
-print("max rel diff = %.2e" % (np.max(np.abs(a[:n] - b[:n])) / max(np.max(np.abs(a[:n])), 1e-300)))
-PY
+  # max |new - ref| / max |ref| over the file read as 8-byte reals (od + awk: no python/numpy needed)
+  paste -d' ' <(od -An -v -tf8 -w8 $1) <(od -An -v -tf8 -w8 $2) | \
+    awk '{d = $1 - $2; if (d < 0) d = -d; if (d > m) m = d; a = ($1 < 0) ? -$1 : $1; if (a > M) M = a}
+         END {if (M > 0) printf "max rel diff = %.2e\n", m / M; else print "differ"}'
 }
 tstep() { grep "time per time step" $1/out.txt 2>/dev/null | awk '{print ($NF == "s") ? $(NF-1) : $NF}'; }
 tvel()  { grep "velocity solve" $1/out.txt 2>/dev/null | head -1 | awk '{print $9}'; }   # mean over the ranks
