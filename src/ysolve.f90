@@ -25,7 +25,7 @@
 !
 module mod_ysolve
   use mod_types
-  use mod_param , only: nxh,nz,ny,lx,lz,fd_order,abort_run,vv_neumann,pres_lu_stored,helm_lu_stored,rk_stages
+  use mod_param , only: nxh,nz,ny,lx,lz,fd_order,abort_run,vv_neumann,pres_lu_stored,rk_stages
   use mod_decomp, only: nkx,nkz,kx_lo,kz_lo
   use mod_compact, only: nbw,ca1 => a1,cb1 => b1,ca2 => a2,cb2 => b2,ct1w => t1w,ct1d => t1d,ct1u => t1u, &
                          ct2w => t2w,ct2d => t2d,ct2u => t2u,cc1 => c1,ccn => cn,cnc1 => nc1,cncn => ncn, &
@@ -61,11 +61,6 @@ module mod_ysolve
   real(rp), allocatable :: minv_i(:,:,:,:)   ! (36,nkx,nkz,rk_stages) inverse 6x6 influence matrices
   real(rp), allocatable :: hinv_i(:,:,:,:)   ! (4 ,nkx,nkz,rk_stages) inverse 2x2 wall corrections of the Helmholtz solves
   real(rp) :: c_cached(4) = -1._rp
-  ! stored factors of the Helmholtz solves (helm_lu_stored): luh of ca A2 + cb B2 with both wall rows replaced,
-  ! factorised once per RK substep (visc_theta > 0 and 'vv'); luv of k^2 A2 - B2 ('vv'), once at start-up.
-  ! Layout as lup/lum (multipliers at -klh..-1, U at 0..kuh). Allocated with size 1 in y when not used, so
-  ! that the kernels that reference them only in the other branch still find them present on the device.
-  real(rp), allocatable :: luh(:,:,:,:),luv(:,:,:,:)
   complex(rp), allocatable :: vit(:,:,:),cvec(:,:,:),tw1(:,:,:)
   !
   ! velocity-vorticity method ('vv')
@@ -1006,45 +1001,7 @@ contains
     minv_i = 0._rp; hinv_i = 0._rp; vit = 0._rp; cvec = 0._rp; tw1 = 0._rp
     !$acc enter data copyin(minv_i,hinv_i,vit,cvec,tw1)
     c_cached(:) = -1._rp
-    call alloc_helm_lu
   end subroutine init_implicit
-  !
-  subroutine alloc_helm_lu
-    ! luh (and luv with 'vv'), full size with helm_lu_stored, otherwise size 1 in y (see their declaration)
-    use mod_param, only: ns_method
-    implicit none
-    integer :: nyl
-    if(allocated(luh)) return
-    if(klh > nbw .or. kuh > nbw) call abort_run('alloc_helm_lu: band wider than nbw')
-    nyl = merge(ny,1,helm_lu_stored)
-    allocate(luh(nkx,nkz,nyl,-klh:kuh))
-    luh = 0._rp
-    nyl = merge(ny,1,helm_lu_stored .and. ns_method == 'vv')
-    allocate(luv(nkx,nkz,nyl,-klh:kuh))
-    luv = 0._rp
-    !$acc enter data copyin(luh,luv)
-  end subroutine alloc_helm_lu
-  !
-  subroutine helm_factor(c)
-    !
-    ! factors of ca A2 + cb B2 (ca = 1 + c k^2, cb = -c, both wall rows replaced) for every column except
-    ! the Nyquist columns, for all Helmholtz solves of one RK substep (helm_lu_stored)
-    !
-    implicit none
-    real(rp), intent(in) :: c
-    integer :: i,j
-    real(rp) :: ca,cb
-    !$acc parallel loop gang vector collapse(2) default(present) private(ca,cb) async(1)
-    do j=1,nkz
-      do i=1,nkx
-        if(.not. isnyq(j)) then
-          ca = 1._rp + c*kmod(i,j)**2
-          cb = -c
-          call bfactor(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,.true.,.true.,luh)
-        end if
-      end do
-    end do
-  end subroutine helm_factor
   !
   subroutine dcol(n1,n2,n,i,j,b,tw,td,tu,f,df)
     ! df = A^{-1} B f for column (i,j) (A tridiagonal, Thomas factors tw,td,tu); df /= f
@@ -1148,51 +1105,6 @@ contains
     call bsolve(n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,.true.,.true.,x,uf)
   end subroutine hsolve
   !
-  subroutine hsolve_lu(n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,h,g,x,lu,t1,tn)
-    !
-    ! hsolve with the factors of ca A2 + cb B2 from bfactor (both wall rows replaced): the same operations
-    ! without the elimination, so the same result to the last bit
-    !
-    !$acc routine seq
-    implicit none
-    integer , intent(in) :: n1,n2,n,i,j,kl,ku
-    real(rp), intent(in) :: ca,cb,a2(-1:1,n),b2(-nbw:nbw,n),h(4)
-    complex(rp), intent(in) :: g(n1,n2,n)
-    complex(rp), intent(inout) :: x(n1,n2,n)
-    real(rp), intent(in) :: lu(n1,n2,n,-kl:ku)
-    complex(rp), intent(out) :: t1,tn
-    complex(rp) :: e1,e2
-    call a2rhs(n1,n2,n,i,j,a2,g,x)
-    call bsubst(n1,n2,n,i,j,kl,ku,lu,x)
-    e1 = bmul(n1,n2,n,i,j,1,ca,cb,a2,b2,x) - a2( 1,1)*g(i,j,2)
-    e2 = bmul(n1,n2,n,i,j,n,ca,cb,a2,b2,x) - a2(-1,n)*g(i,j,n-1)
-    t1 = -(h(1)*e1 + h(3)*e2)
-    tn = -(h(2)*e1 + h(4)*e2)
-    call a2rhs(n1,n2,n,i,j,a2,g,x)
-    x(i,j,2)   = x(i,j,2)   + t1*a2(-1,2)
-    x(i,j,n-1) = x(i,j,n-1) + tn*a2( 1,n-1)
-    call bsubst(n1,n2,n,i,j,kl,ku,lu,x)
-  end subroutine hsolve_lu
-  !
-  subroutine hsolve_x(st,n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,h,g,x,uf,lu,t1,tn)
-    ! hsolve (st = .false.: factorise on the fly) or hsolve_lu (st = .true.: stored factors lu)
-    !$acc routine seq
-    implicit none
-    logical , intent(in) :: st
-    integer , intent(in) :: n1,n2,n,i,j,kl,ku
-    real(rp), intent(in) :: ca,cb,a2(-1:1,n),b2(-nbw:nbw,n),h(4)
-    complex(rp), intent(in) :: g(n1,n2,n)
-    complex(rp), intent(inout) :: x(n1,n2,n)
-    real(rp), intent(inout) :: uf(n1,n2,n,0:ku)
-    real(rp), intent(in) :: lu(n1,n2,n,-kl:ku)
-    complex(rp), intent(out) :: t1,tn
-    if(st) then
-      call hsolve_lu(n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,h,g,x,lu,t1,tn)
-    else
-      call hsolve(n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,h,g,x,uf,t1,tn)
-    end if
-  end subroutine hsolve_x
-  !
   subroutine add_a1(n1,n2,n,i,j,a1,f,x)
     ! x <- x + A1 f (all rows)
     !$acc routine seq
@@ -1210,7 +1122,7 @@ contains
   end subroutine add_a1
   !
   subroutine imp_conds(n1,n2,n,i,j,kk,klh,kuh,ca,cb,a1,b1,a2,b2,c1,cn,nc1,ncn,h,psi,phi,sx,uf, &
-                       rhs1,apsn,db,dt_,cc,st,lu)
+                       rhs1,apsn,db,dt_,cc)
     !
     ! on input psi holds g = r_y - D1 phi; computes v (in sx) from L v = g (interior), v = 0
     ! (walls), and conditions 3-6: definitions of delta_b,t and continuity at the walls
@@ -1223,11 +1135,9 @@ contains
     real(rp), intent(inout) :: uf(n1,n2,n,0:kuh)
     complex(rp), intent(in) :: rhs1,apsn,db,dt_
     complex(rp), intent(inout) :: cc(6)
-    logical , intent(in) :: st
-    real(rp), intent(in) :: lu(n1,n2,n,-klh:kuh)
     complex(rp) :: t1,tn,s5,s6
     integer :: r
-    call hsolve_x(st,n1,n2,n,i,j,klh,kuh,ca,cb,a2,b2,h,psi,sx,uf,lu,t1,tn)
+    call hsolve(n1,n2,n,i,j,klh,kuh,ca,cb,a2,b2,h,psi,sx,uf,t1,tn)
     cc(3) = db  - (t1 - psi(i,j,1))
     cc(4) = dt_ - (tn - psi(i,j,n))
     s5 = (0._rp,0._rp); s6 = (0._rp,0._rp)
@@ -1335,7 +1245,7 @@ contains
                 psi(i,j,r) = -psi(i,j,r) - kk*phi(i,j,r)   ! g = r_y - D1 phi with r_y = 0
               end do
               call imp_conds(nkx,nkz,ny,i,j,kk,klh,kuh,ca,cb,a1,b1,a2,b2,c1,cn,nc1,ncn,h,psi,phi,sx,uf, &
-                             rhs1,apsn,xs(1),xs(2),cc,.false.,luh)
+                             rhs1,apsn,xs(1),xs(2),cc)
               do l=1,6
                 mat(l,m) = real(cc(l),rp)
               end do
@@ -1389,7 +1299,6 @@ contains
       call implicit_matrices(q,c)
       c_cached(q) = c
     end if
-    if(helm_lu_stored) call helm_factor(c)
     nit = 0
     dvrel = 0._rp
     do m=1,impl_maxit
@@ -1432,7 +1341,7 @@ contains
               psi(i,j,r) = v(i,j,r) - psi(i,j,r) - kk*phi(i,j,r)
             end do
             call imp_conds(nkx,nkz,ny,i,j,kk,klh,kuh,ca,cb,a1,b1,a2,b2,c1,cn,nc1,ncn,h,psi,phi,sx,uf, &
-                           rhs1,apsn,zero,zero,cc,helm_lu_stored,luh)
+                           rhs1,apsn,zero,zero,cc)
             do l=1,6
               xs(l) = zero
               do r=1,6
@@ -1453,7 +1362,7 @@ contains
             do r=1,ny
               psi(i,j,r) = v(i,j,r) - psi(i,j,r) - kk*phi(i,j,r)
             end do
-            call hsolve_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,psi,sx,uf,luh,t1,tn)
+            call hsolve(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,psi,sx,uf,t1,tn)
             do r=1,ny
               dvm = max(dvm,abs(sx(i,j,r)-vit(i,j,r)))
               vm  = max(vm ,abs(sx(i,j,r)))
@@ -1495,12 +1404,12 @@ contains
           do r=1,ny
             psi(i,j,r) = u(i,j,r) - cmplx(0._rp,kx,rp)*phi(i,j,r)
           end do
-          call hsolve_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,psi,sx,uf,luh,t1,tn)
+          call hsolve(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,psi,sx,uf,t1,tn)
           do r=1,ny
             u(i,j,r) = sx(i,j,r)
             psi(i,j,r) = w(i,j,r) - cmplx(0._rp,kz,rp)*phi(i,j,r)
           end do
-          call hsolve_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,psi,sx,uf,luh,t1,tn)
+          call hsolve(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,psi,sx,uf,t1,tn)
           do r=1,ny
             w(i,j,r) = sx(i,j,r)
             v(i,j,r) = vit(i,j,r)
@@ -1608,19 +1517,6 @@ contains
       ndw1 = nc1; ndwn = ncn
     end if
     !$acc enter data copyin(dw1,dwn)
-    call alloc_helm_lu
-    if(helm_lu_stored) then
-      !
-      ! the k-only matrix k^2 A2 - B2 of (D2 - k^2) v = phi: factorised once (both wall rows replaced)
-      !
-      !$acc parallel loop gang vector collapse(2) default(present) async(1)
-      do j=1,nkz
-        do i=1,nkx
-          if(.not.(ismean(i,j) .or. isnyq(j))) &
-            call bfactor(nkx,nkz,ny,i,j,klh,kuh,kmod(i,j)**2,-1._rp,a2,b2,.true.,.true.,luv)
-        end do
-      end do
-    end if
     !
     ! wall corrections of the (k-only) operator  k^2 - D2  used for (D2 - k^2) v = phi
     !
@@ -1670,39 +1566,6 @@ contains
     x(i,j,1) = wa_; x(i,j,n) = wb_
     call bsolve(n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,.true.,.true.,x,uf)
   end subroutine hsolve_ab
-  !
-  subroutine hsolve_ab_x(st,n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,h,g,x,uf,lu,wa_,wb_)
-    !
-    ! hsolve_ab (st = .false.), or the same with the stored factors lu of ca A2 + cb B2 (st = .true.; both
-    ! wall rows replaced): the same operations without the elimination, so the same result to the last bit
-    !
-    !$acc routine seq
-    implicit none
-    logical , intent(in) :: st
-    integer , intent(in) :: n1,n2,n,i,j,kl,ku
-    real(rp), intent(in) :: ca,cb,a2(-1:1,n),b2(-nbw:nbw,n),h(4)
-    complex(rp), intent(in) :: g(n1,n2,n),wa_,wb_
-    complex(rp), intent(inout) :: x(n1,n2,n)
-    real(rp), intent(inout) :: uf(n1,n2,n,0:ku)
-    real(rp), intent(in) :: lu(n1,n2,n,-kl:ku)
-    complex(rp) :: e1,e2,t1,tn
-    if(.not. st) then
-      call hsolve_ab(n1,n2,n,i,j,kl,ku,ca,cb,a2,b2,h,g,x,uf,wa_,wb_)
-      return
-    end if
-    call a2rhs(n1,n2,n,i,j,a2,g,x)
-    x(i,j,1) = wa_; x(i,j,n) = wb_
-    call bsubst(n1,n2,n,i,j,kl,ku,lu,x)
-    e1 = bmul(n1,n2,n,i,j,1,ca,cb,a2,b2,x) - a2( 1,1)*g(i,j,2)
-    e2 = bmul(n1,n2,n,i,j,n,ca,cb,a2,b2,x) - a2(-1,n)*g(i,j,n-1)
-    t1 = -(h(1)*e1 + h(3)*e2)
-    tn = -(h(2)*e1 + h(4)*e2)
-    call a2rhs(n1,n2,n,i,j,a2,g,x)
-    x(i,j,2)   = x(i,j,2)   + t1*a2(-1,2)
-    x(i,j,n-1) = x(i,j,n-1) + tn*a2( 1,n-1)
-    x(i,j,1) = wa_; x(i,j,n) = wb_
-    call bsubst(n1,n2,n,i,j,kl,ku,lu,x)
-  end subroutine hsolve_ab_x
   !
   subroutine vv_state_from_velocity(u,v,w)
     !
@@ -1858,18 +1721,16 @@ contains
           do l=1,4
             h(l) = hinv_c(l,i,j,q)
           end do
-          ! helm_lu_stored: ca A2 + cb B2 factorised once here for its 3 (mean column 2) solves of this substep
-          if(helm_lu_stored) call bfactor(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,.true.,.true.,luh)
           !
           ! omega_y (U00 in the mean column)
           !
-          call hsolve_ab_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,om,sx,uf,luh,zero,zero)
+          call hsolve_ab(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,om,sx,uf,zero,zero)
           do r=1,ny
             om(i,j,r) = sx(i,j,r)
           end do
           if(ismean(i,j)) then
             ! W00 in the mean column of phv
-            call hsolve_ab_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,phv,sx,uf,luh,zero,zero)
+            call hsolve_ab(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,phv,sx,uf,zero,zero)
             do r=1,ny
               phv(i,j,r) = sx(i,j,r)
               u(i,j,r) = om(i,j,r); w(i,j,r) = sx(i,j,r); v(i,j,r) = zero
@@ -1881,11 +1742,11 @@ contains
             !
             ! particular solution: phi_p = 0 at the walls, v_p = 0 at the walls
             !
-            call hsolve_ab_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,phv,sx,uf,luh,zero,zero)
+            call hsolve_ab(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,phv,sx,uf,zero,zero)
             do r=1,ny
               psi(i,j,r) = -sx(i,j,r)
             end do
-            call hsolve_ab_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,k2,-1._rp,a2,b2,hv,psi,wa,uf,luv,zero,zero)
+            call hsolve_ab(nkx,nkz,ny,i,j,klh,kuh,k2,-1._rp,a2,b2,hv,psi,wa,uf,zero,zero)
             d1 = zero; dn = zero
             do r=1,ndw1
               d1 = d1 + dw1(r)*wa(i,j,r)
@@ -1896,12 +1757,12 @@ contains
             ! wall values of phi such that D1 v = 0 at both walls
             cp = -(ginv_v(1,i,j,q)*d1 + ginv_v(3,i,j,q)*dn)
             cm = -(ginv_v(2,i,j,q)*d1 + ginv_v(4,i,j,q)*dn)
-            call hsolve_ab_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,phv,sx,uf,luh,cp,cm)
+            call hsolve_ab(nkx,nkz,ny,i,j,klh,kuh,ca,cb,a2,b2,h,phv,sx,uf,cp,cm)
             do r=1,ny
               psi(i,j,r) = -sx(i,j,r)
               phv(i,j,r) = sx(i,j,r)
             end do
-            call hsolve_ab_x(helm_lu_stored,nkx,nkz,ny,i,j,klh,kuh,k2,-1._rp,a2,b2,hv,psi,v,uf,luv,zero,zero)
+            call hsolve_ab(nkx,nkz,ny,i,j,klh,kuh,k2,-1._rp,a2,b2,hv,psi,v,uf,zero,zero)
             !
             ! u and w from continuity and omega_y (Eqs. (12)-(13))
             !

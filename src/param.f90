@@ -36,11 +36,6 @@ module mod_param
   real(rp) :: impl_tol = 1.e-12_rp         ! convergence: max|v^{m+1}-v^m| < impl_tol*max|v|
   logical  :: pres_lu_stored = .true.      ! factorise the pressure matrices B1 +- k A1 once at start-up (10 reals,
                                            !   18 with fd_order = 8, per spectral point); .false.: factorise them in every pressure step
-  logical  :: helm_lu_stored = .false.     ! visc_theta > 0 or 'vv': factorise the Helmholtz matrix once per RK substep and
-                                           !   reuse it in all its solves (kl2+ku2+1 = 7 reals per spectral point, 11 with
-                                           !   fd_order = 8); with 'vv' also the k-only matrix k^2 A2 - B2 once at start-up (as
-                                           !   many reals again). .false.: factorise in every solve. Same results to the last bit;
-                                           !   on one CPU core no faster (PERF.md): measure on the GPU before using it
   character(len=16) :: nl_form = 'rotational' ! 'rotational' (energy conserving, 9 FFTs) or 'advective' (as in the paper, 15 FFTs)
   !
   ! &time
@@ -147,8 +142,7 @@ contains
     integer :: iunit,ios
     character(len=512) :: infile
     namelist /grid/ nx,ny,nz,lx,lz,grid_type,grid_alpha,grid_file,fd_order,dealias
-    namelist /physics/ re,forcing,ubulk,dpdx,ns_method,vv_neumann,nl_form,visc_theta,impl_maxit,impl_tol,pres_lu_stored, &
-                       helm_lu_stored
+    namelist /physics/ re,forcing,ubulk,dpdx,ns_method,vv_neumann,nl_form,visc_theta,impl_maxit,impl_tol,pres_lu_stored
     namelist /time/ nstep,tmax,wall_time_max,dt,fixed_dt,dt_max,dt_growth,cfl,cfl_visc,rk_stages
     namelist /init/ init_type,init_amp,init_noise,ls_nmin,ls_nmax,init_seed,mode_file,mode_kx,mode_kz,restart_file,reset_time
     namelist /output/ data_dir,iout_log,iout_stats,iout_save_stats,iout_restart,iout_field,tstats_start,stats_restart, &
@@ -199,7 +193,6 @@ contains
     if(dt_growth < 1._rp) call abort_run('dt_growth must be >= 1')
     if(all(ns_method /= ['im ','vv '])) call abort_run("ns_method must be 'im' or 'vv'")
     if(ns_method == 'vv') pres_lu_stored = .false.  ! 'vv' has no pressure step: no stored pressure factors
-    if(visc_theta == 0._rp .and. ns_method /= 'vv') helm_lu_stored = .false.  ! no Helmholtz solves of the velocity
     if(all(vv_neumann /= ['explicit','compact '])) call abort_run("vv_neumann must be 'explicit' or 'compact'")
     if(visc_theta < 0._rp .or. visc_theta > 1._rp) call abort_run('0 <= visc_theta <= 1 required')
     if(any(scal_theta(:) < 0._rp .or. scal_theta(:) > 1._rp)) call abort_run('0 <= scal_theta <= 1 required')

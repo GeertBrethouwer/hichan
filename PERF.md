@@ -131,11 +131,10 @@ and with OpenACC also the GPU memory actually used after the initialisation. Per
 | per scalar: s, N, N_old | 24 |
 | physical fields on the dealiased grid, 7 × 18 B (`rotational`); 5 × 18 B with `nl_form = 'advective'` | 126 (90) |
 | wall-normal solver work arrays | 48 |
-| FFT buffers (shared between stages; also the cuFFT work area) | 18 (30 with cuDecomp in double precision or `fft_2d`, see *Fused FFTs and transposes*) |
+| FFT buffers (shared between stages; also the cuFFT work area) | 30 |
 | transpose buffers (MPI or diezDecomp; cuDecomp similar, printed at start-up) | 24 (12 with `transpose_prec = 'single'`; cuDecomp single: about the same as double, because of staging arrays) |
 | implicit viscous terms (`visc_theta > 0`) / `'vv'` | +24 / +32 |
 | stored pressure factors (`pres_lu_stored = .true.`, the default; not with `'vv'`) | +40 (`fd_order` 4, 6), +72 (8) |
-| stored Helmholtz factors (`helm_lu_stored = .true.`, default `.false.`; `visc_theta > 0` / `'vv'`) | +56 / +112 (`fd_order` 4, 6), +88 / +176 (8) |
 | `fd_order = 8`: wider band in the solver work arrays | +8 |
 
 Explicit, rotational form, one scalar: about 330 bytes per point with `pres_lu_stored = .false.`, 370 with the
@@ -149,36 +148,7 @@ sized by the actual band of B1 (±2 for `fd_order` 4 and 6, ±4 for 8).
 **`pres_lu_stored`** (`&physics`): the matrices B1 ± k A1 of the pressure step depend only on k, so by default they
 are factorised once at start-up instead of four times per wavenumber pair and RK substep. Results are bitwise
 identical. On one CPU core the pressure step was 19 % faster (64 × 129 × 64); measure the gain on the GPU with
-`timing = .true.` (line `velocity solve`). Measured again on another CPU (64 × 129 × 64, one rank):
-7 % faster.
-
-**`helm_lu_stored`** (`&physics`, default `.false.`): with `visc_theta > 0` and with `'vv'` every Helmholtz solve
-factorises the banded matrix ca A2 + cb B2 again, although it is the same for all solves of one RK substep: per
-wavenumber pair and substep 6 times in the `'vv'` step (plus 4 factorisations of the k-only matrix k² A2 − B2), and
-2 × (iterations + 1) × 2 times in the implicit step (about 30 with 7 iterations). With `helm_lu_stored = .true.`
-the Helmholtz matrix is factorised once per substep and the k-only matrix once at start-up; the solves only
-substitute. The results are identical to the last bit (CPU, 1–4 ranks, orders 4–8). On one CPU core
-(64 × 129 × 64) the velocity solve was 3.5 % faster with `visc_theta = 0.5` and 12 % *slower* with `'vv'`: the
-on-the-fly factorisation costs few operations, and reading the stored factors costs as much memory traffic as
-writing and reading the U rows during the factorisation. It is therefore off by default. On the GPU the balance
-may differ: compare the line `velocity solve` with `timing = .true.` for `.false.` and `.true.`
-(`examples/arrhenius_fused_lu_check.sh` does this).
-
-### Fused FFTs and transposes
-
-Every transform used to copy the data twice more than needed: after the x-FFT into a separate x-pencil array
-(truncation to nx/2 modes and scaling), which the transpose then packed into its send buffer, and after the
-transpose into a y-pencil array, which was copied with the truncation in z (or zero padding) into the z-FFT array.
-Now the transposes are split into a send part (pack, exchange) and a receive part (unpack), and the truncation,
-zero padding and scaling are done in the pack and unpack loops (`mod_decomp`: `tra_*`, `trb_*`). The x-FFT output,
-the z-FFT array and the y-pencil of grid A share one buffer, so the second FFT buffer is not needed (on GPUs it is
-only the shared cuFFT work area): 12 B less per point, and 2 copy passes less per transform. The results are
-identical to the last bit. On 4 CPU ranks (128 × 97 × 128, `transpose_lib = 'mpi'`) the time per step was 3–12 %
-shorter, on one rank the same.
-
-This is used for `'mpi'`, `'diezdecomp'` and for cuDecomp with `transpose_prec = 'single'` (the rounding to single
-precision is then also done in the pack and unpack loops, instead of in separate conversion passes). cuDecomp in
-double precision transposes directly from one array into the other and keeps the old path, as does `fft_2d`.
+`timing = .true.` (line `velocity solve`).
 
 Up to version 7d129bc the four FFT buffers were separate (50 instead of 30 B per point) and every cuFFT plan
 allocated its own work area (up to ~6 B per point per plan). That made this example ≈ 84 GB of arrays per GPU

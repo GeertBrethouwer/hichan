@@ -188,11 +188,7 @@ contains
     b(4) = 0
     if(visc_theta > 0._rp .and. ns_method /= 'vv') b(4) = b(4) + sp*3 + 8_i8*40*rk_stages*nkx*nkz
     if(ns_method == 'vv')  b(4) = b(4) + sp*4 + 8_i8*(8*rk_stages+4)*nkx*nkz
-    if(helm_lu_stored) b(4) = b(4) + merge(2,1,ns_method == 'vv')*8_i8*(max(kl2,1)+max(ku2,1)+1)*nkx*nkz*ny  ! luh (, luv)
     b(5) = 16_i8*(max(int(mx/2+1,i8)*nzA*nyA,int(mz,i8)*nyA*nkx) + max(int(nxh,i8)*nzA*nyA,int(nz,i8)*nyA*nkx))
-    ! fused FFT/transposes (mod_fft): no second FFT buffer (on GPUs it is then only the cuFFT work area)
-    if(tr_split .and. .not.(fft_2d .and. p1 == 1 .and. nzA == mz .and. nkx == nxh)) &
-      b(5) = 16_i8*max(int(mx/2+1,i8)*nzA*nyA,int(mz,i8)*nyA*nkx)
     b(6) = tr_work_bytes
     b(7) = sum(b(1:6))
     call MPI_REDUCE(b,bmax,7,MPI_INTEGER8,MPI_MAX,0,MPI_COMM_WORLD,ierr)
