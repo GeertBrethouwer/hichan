@@ -15,7 +15,7 @@ module mod_rk
   use mod_decomp , only: nkx,nkz,nzA,nyA,yA_lo,zA_lo
   use mod_fields
   use mod_fft    , only: fwd_fft,bwd_fft
-  use mod_timer  , only: tic,toc,tm_nl,tm_dt,tm_vsolve,tm_ssolve
+  use mod_timer  , only: tic,toc,tm_nl,tm_dt,tm_vsolve,tm_ssolve,tm_vs_cfr
   use mod_ysolve , only: deriv1,deriv1m,add_lap,pressure_step,scalar_solve,cfr_correct,kxv,kzv,mean_owner,i00,j00, &
                          set_implicit_guess,pressure_step_implicit,cfr_correct_implicit,mean_gradient_max, &
                          vv_rhs_terms,vv_step,vv_cfr,phv,om
@@ -471,7 +471,9 @@ contains
         c = rk_bsmr(q)*dtcur*visc
         call tic(tm_vsolve)
         call vv_step(u,v,w,q,c)
-        if(forcing == 'cfr') call vv_cfr(u,ubulk,dpe,dtb,c,q)
+        if(forcing == 'cfr') then
+          call tic(tm_vs_cfr); call vv_cfr(u,ubulk,dpe,dtb,c,q); call toc(tm_vs_cfr)
+        end if
         call toc(tm_vsolve)
       else if(visc_theta == 0._rp) then
         call update(u,nu,nuo,dtg,dtz)
@@ -479,7 +481,9 @@ contains
         call update(w,nw,nwo,dtg,dtz)
         call tic(tm_vsolve)
         call pressure_step(u,v,w)
-        if(forcing == 'cfr') call cfr_correct(u,ubulk,dpe,dtb)
+        if(forcing == 'cfr') then
+          call tic(tm_vs_cfr); call cfr_correct(u,ubulk,dpe,dtb); call toc(tm_vs_cfr)
+        end if
         call toc(tm_vsolve)
       else
         !
@@ -492,7 +496,9 @@ contains
         c = visc_theta*dtb*visc
         call tic(tm_vsolve)
         call pressure_step_implicit(u,v,w,q,c,impl_nit,impl_res)
-        if(forcing == 'cfr') call cfr_correct_implicit(u,ubulk,dpe,dtb,c,q)
+        if(forcing == 'cfr') then
+          call tic(tm_vs_cfr); call cfr_correct_implicit(u,ubulk,dpe,dtb,c,q); call toc(tm_vs_cfr)
+        end if
         call toc(tm_vsolve)
       end if
       if(forcing == 'cfr') then

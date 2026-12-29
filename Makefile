@@ -108,7 +108,7 @@ $(BUILDDIR)/compact.o:  $(BUILDDIR)/param.o
 $(BUILDDIR)/decomp.o:   $(BUILDDIR)/param.o $(DZOBJS)
 $(BUILDDIR)/timer.o:    $(BUILDDIR)/decomp.o
 $(BUILDDIR)/fft.o:      $(BUILDDIR)/decomp.o $(BUILDDIR)/timer.o
-$(BUILDDIR)/ysolve.o:   $(BUILDDIR)/decomp.o $(BUILDDIR)/compact.o
+$(BUILDDIR)/ysolve.o:   $(BUILDDIR)/decomp.o $(BUILDDIR)/compact.o $(BUILDDIR)/timer.o
 $(BUILDDIR)/fields.o:   $(BUILDDIR)/decomp.o
 $(BUILDDIR)/rk.o:       $(BUILDDIR)/fields.o $(BUILDDIR)/fft.o $(BUILDDIR)/ysolve.o $(BUILDDIR)/timer.o
 $(BUILDDIR)/stats.o:    $(BUILDDIR)/ysolve.o

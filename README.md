@@ -50,14 +50,18 @@ src/main.f90       main program
 configs/           machine settings (arrhenius.mk, generic_gpu.mk)
 examples/          input_reference.nml (every input item, commented), ts_wave (paper Sec. 5.1, check.py),
                    scalar_check (exact laminar scalar solutions), rayleigh_benard and vertical_channel
-                   (active scalars, check.py), retau180, retau395 (paper Sec. 5.3), arrhenius_job.sh
+                   (active scalars, check.py), retau180, retau395 (paper Sec. 5.3), arrhenius_job.sh,
+                   arrhenius_profile.sh (timers, Nsight Systems and Nsight Compute of a run directory)
 tools/             build_cudecomp.sh, get_diezdecomp.sh, os_mode.py (Orr–Sommerfeld modes), plot_stats.py (wall units),
                    restart_slices.py (2D slices from a restart file -> .mat), plot_slices.m (MATLAB/Octave),
                    mean_tauw.m (time-averaged tau_w, u_tau, Re_tau and wall scalar gradients from
                    log.dat, written to utau.dat; MATLAB/Octave),
                    plot_timing.m (time per step and its parts, spikes; with timing = .true.),
                    ygrid.f90 (y and dy, optionally y+ and dy+, for given ny/grid type/alpha: make ygrid;
-                   build/ygrid 193 tanh 4.0 395)
+                   build/ygrid 193 tanh 4.0 395),
+                   profiling (used by examples/arrhenius_profile.sh; from stag4dns): kernel_groups.py (GPU kernel
+                   time per routine), nsys_gaps.py, nsys_idle.py (GPU idle time and its causes), ncu_summary.py,
+                   ncu_stalls.py (Nsight Compute tables), nml_set.py (copy input.nml with items changed)
 ```
 
 ## The numerical method in brief
@@ -417,7 +421,11 @@ comment, items that are not given keep their defaults, and per-scalar items are 
     statistics and output files. For each part it gives the number of calls, the min/mean/max over the MPI
     ranks (load imbalance), the percentage of the time loop and the time per step. It also gives the
     distribution of the time per step (min/median/mean/max), the number of steps slower than 2× the median,
-    and the 10 slowest steps with their breakdown.
+    and the 10 slowest steps with their breakdown. A second block gives the parts of the velocity solve:
+    the matrices (implicit viscous terms and `'vv'`; recomputed whenever Δt changes), the solves (with
+    `visc_theta > 0` once per iteration of the pressure/velocity coupling, with the mean number of iterations
+    per RK stage), the convergence check of the iterations (waits for the GPU and the slowest rank, then
+    MPI_Allreduce), the final velocities and the flow-rate correction. Only the time loop is measured.
   * `timing_steps.dat`: one line per time step. Columns: step, t, Δt, the wall-clock time of the step
     (slowest rank, fastest rank, mean), and the time of the step spent in FFTs incl. transposes, transposes
     alone, velocity solve, scalar solves and output (max over the ranks). Plot it with
@@ -427,6 +435,10 @@ comment, items that are not given keep their defaults, and per-scalar items are 
     attributed to the right part. This costs a little (≈3% on CPU; on the GPU it removes some overlap of
     kernel launches). With `.false.` the parts are less exact, but the time per step stays exact. The
     results do not depend on the timing settings.
+  * Profiling on Arrhenius: `sbatch -A <project> -N <nodes> $HOME/hichan/examples/arrhenius_profile.sh` from a
+    run directory runs the timers without profiler, Nsight Systems and Nsight Compute on rank 0 with a few
+    steps of its `input.nml` (no output files; nothing in the run directory is changed) and writes
+    `profile_<jobid>/profile_summary.txt`. Settings at the top of the script.
 
 ## 2D slices for MATLAB
 

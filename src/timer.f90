@@ -19,8 +19,10 @@ module mod_timer
   private
   integer, parameter, public :: tm_loop = 1, tm_rk = 2, tm_nl = 3, tm_dt = 4, tm_vsolve = 5, &
                                 tm_ssolve = 6, tm_fft = 7, tm_tr = 8, tm_log = 9, tm_stats = 10, &
-                                tm_io = 11
-  integer, parameter :: ntm = 11
+                                tm_io = 11, &
+                                ! parts of the velocity solve (tm_vsolve), reported in their own block
+                                tm_vs_mat = 12, tm_vs_sol = 13, tm_vs_chk = 14, tm_vs_fin = 15, tm_vs_cfr = 16
+  integer, parameter :: ntm = 16, nmain = 11
   character(len=44), parameter :: tname(ntm) = [character(len=44) :: &
     'time loop (total)'                           , &
     '  RK3 steps'                                 , &
@@ -32,7 +34,12 @@ module mod_timer
     '  transposes (communication, all calls)'     , &
     'log output (divergence, log.dat)'            , &
     'statistics (accumulate, write)'              , &
-    'restart and field files'                     ]
+    'restart and field files'                     , &
+    '  matrices (implicit, vv; when dt changes)'  , &
+    '  solves (implicit: once per iteration)'     , &
+    '  convergence check (wait, MPI_Allreduce)'   , &
+    '  final velocities (implicit)'               , &
+    '  flow-rate correction (cfr)'                ]
   real(rp) :: ttot(ntm) = 0._rp, tbeg(ntm) = 0._rp
   integer  :: ncall(ntm) = 0
   !
@@ -78,6 +85,8 @@ contains
                        '      t_fft+tr   t_transpose      t_vsolve      t_ssolve      t_output'
       allocate(hist(ncol+3,1024))
     end if
+    ! only the time loop is measured (not the set-up: initial projection, influence matrices, ...)
+    ttot(:) = 0._rp; ncall(:) = 0
     tprev(:) = ttot(:)
     tmark = MPI_WTIME()
     call tic(tm_loop)
@@ -136,6 +145,7 @@ contains
     real(rp), allocatable :: ts(:)
     integer :: ierr,nproc_,i,j,u(2),iu,nspike,ntop
     integer, allocatable :: idx(:)
+    character(len=44) :: lab
     if(.not.timing) return
     call toc(tm_loop)
     call MPI_COMM_SIZE(MPI_COMM_WORLD,nproc_,ierr)
@@ -154,7 +164,7 @@ contains
       write(u(iu),'(a)') ' wall-clock times in s; min/mean/max over the ranks; % of the mean time-loop time'
       write(u(iu),'(a)') ' ---------------------------------------------------------------------------------------'
       write(u(iu),'(a44,a8,3a11,a8,a11)') 'part of the code','calls','min','mean','max','%','ms/step'
-      do i=1,ntm
+      do i=1,nmain
         write(u(iu),'(a44,i8,3f11.3,f8.1,f11.3)') tname(i),ncall(i),tmin(i),tsum(i)/nproc_,tmax(i), &
                                                   100*tsum(i)/nproc_/tloop,1000*tsum(i)/nproc_/max(nsteps,1)
         if(i == tm_ssolve) then
@@ -167,6 +177,23 @@ contains
       write(u(iu),'(a44,8x,11x,f11.3,11x,f8.1,f11.3)') 'rest of the time loop',s,100*s/tloop,1000*s/max(nsteps,1)
       write(u(iu),'(a)') ' (FFTs and transposes include the calls in the nonlinear terms, statistics and output)'
       if(.not.timing_sync) write(u(iu),'(a)') ' (timing_sync = F: GPU work may be attributed to a later part)'
+      !
+      ! parts of the velocity solve (pressure / influence-matrix step)
+      !
+      if(ncall(tm_vsolve) > 0 .and. sum(ncall(nmain+1:ntm)) > 0) then
+        write(u(iu),'(a)') ' ---------------------------------------------------------------------------------------'
+        write(u(iu),'(a)') ' velocity solve (pressure / vv step), its parts:'
+        do i=nmain+1,ntm
+          if(ncall(i) == 0) cycle
+          write(u(iu),'(a44,i8,3f11.3,f8.1,f11.3)') tname(i),ncall(i),tmin(i),tsum(i)/nproc_,tmax(i), &
+                                                    100*tsum(i)/nproc_/tloop,1000*tsum(i)/nproc_/max(nsteps,1)
+        end do
+        s = (tsum(tm_vsolve)-sum(tsum(nmain+1:ntm)))/nproc_
+        lab = '  rest of the velocity solve'
+        write(u(iu),'(a44,8x,11x,f11.3,11x,f8.1,f11.3)') lab,s,100*s/tloop,1000*s/max(nsteps,1)
+        if(ncall(tm_vs_chk) > 0) write(u(iu),'(a,f6.2,a)') ' (implicit: ',real(ncall(tm_vs_chk),rp)/ncall(tm_vsolve), &
+          ' iterations per RK stage on average; the convergence check includes waiting for the slowest rank)'
+      end if
     end do
     !
     ! time per step: distribution and spikes

@@ -27,6 +27,7 @@ module mod_ysolve
   use mod_types
   use mod_param , only: nxh,nz,ny,lx,lz,fd_order,abort_run,vv_neumann,pres_lu_stored,rk_stages
   use mod_decomp, only: nkx,nkz,kx_lo,kz_lo
+  use mod_timer , only: tic,toc,tm_vs_mat,tm_vs_sol,tm_vs_chk,tm_vs_fin
   use mod_compact, only: nbw,ca1 => a1,cb1 => b1,ca2 => a2,cb2 => b2,ct1w => t1w,ct1d => t1d,ct1u => t1u, &
                          ct2w => t2w,ct2d => t2d,ct2u => t2u,cc1 => c1,ccn => cn,cnc1 => nc1,cncn => ncn, &
                          cwq => wq,ckl1 => kl1,cku1 => ku1,ckl2 => kl2,cku2 => ku2,cew1 => ew1,cewn => ewn, &
@@ -538,6 +539,7 @@ contains
     real(rp) :: kx,kz,kk
     complex(rp) :: cc(6),xs(6),apsn,rhs1,zero
     zero = (0._rp,0._rp)
+    call tic(tm_vs_sol)
     !$acc parallel loop gang vector collapse(2) default(present) private(cc,xs) async(1)
     do j=1,nkz
       do i=1,nkx
@@ -595,6 +597,7 @@ contains
         end if
       end do
     end do
+    call toc(tm_vs_sol)
   end subroutine pressure_step
   !
   subroutine cfr_correct(u,ub_target,dpdx_eff,coef)
@@ -1296,13 +1299,16 @@ contains
     complex(rp) :: cc(6),xs(6),apsn,rhs1,zero,t1,tn
     zero = (0._rp,0._rp)
     if(c /= c_cached(q)) then
+      call tic(tm_vs_mat)
       call implicit_matrices(q,c)
+      call toc(tm_vs_mat)
       c_cached(q) = c
     end if
     nit = 0
     dvrel = 0._rp
     do m=1,impl_maxit
       dvm = 0._rp; vm = 0._rp
+      call tic(tm_vs_sol)
       !$acc parallel loop gang vector collapse(2) default(present) private(h,cc,xs) &
       !$acc reduction(max:dvm,vm) async(1)
       do j=1,nkz
@@ -1371,9 +1377,12 @@ contains
           end if
         end do
       end do
+      call toc(tm_vs_sol)
+      call tic(tm_vs_chk)
       !$acc wait(1)
       buf(:) = [dvm,vm]
       call MPI_ALLREDUCE(MPI_IN_PLACE,buf,2,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,ierr)
+      call toc(tm_vs_chk)
       nit = m
       dvrel = buf(1)/max(buf(2),tiny(1._rp))
       if(dvrel <= impl_tol) exit
@@ -1381,6 +1390,7 @@ contains
     !
     ! final velocities: L u = r_x - i kx phi, L w = r_z - i kz phi, v from the last iterate
     !
+    call tic(tm_vs_fin)
     !$acc parallel loop gang vector collapse(2) default(present) private(h) async(1)
     do j=1,nkz
       do i=1,nkx
@@ -1417,6 +1427,7 @@ contains
         end if
       end do
     end do
+    call toc(tm_vs_fin)
   end subroutine pressure_step_implicit
   !
   subroutine cfr_correct_implicit(u,ub_target,dpdx_eff,coef,c,q)
@@ -1704,9 +1715,12 @@ contains
     complex(rp) :: zero,d1,dn,cp,cm
     zero = (0._rp,0._rp)
     if(c /= c_cached_vv(q)) then
+      call tic(tm_vs_mat)
       call vv_matrices(q,c)
+      call toc(tm_vs_mat)
       c_cached_vv(q) = c
     end if
+    call tic(tm_vs_sol)
     !$acc parallel loop gang vector collapse(2) default(present) private(h,hv) async(1)
     do j=1,nkz
       do i=1,nkx
@@ -1776,6 +1790,7 @@ contains
         end if
       end do
     end do
+    call toc(tm_vs_sol)
   end subroutine vv_step
   !
   subroutine vv_cfr(u,ub_target,dpdx_eff,coef,c,q)
