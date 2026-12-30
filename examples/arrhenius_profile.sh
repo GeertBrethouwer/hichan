@@ -21,6 +21,8 @@
 #   NSTEP_TR    time steps of the run without profiler (default 20; 0 = skip section 1)
 #   NSTEP_NSYS  time steps of the Nsight Systems run (default 10; 0 = skip section 2)
 #   NCU_STEPS   time steps of the Nsight Compute run (default 3; 0 = skip section 3)
+#   TIMERS_ONLY 1 = only section 1 (sets NSTEP_NSYS = NCU_STEPS = 0), to compare settings quickly, e.g.
+#                 export EXTRA="parallel:fft_2d=.true."; sbatch -A <project> -N 3 -t 00:15:00 --export=ALL,TIMERS_ONLY=1 ...
 #   NCU_SKIP    matching kernel launches skipped before Nsight Compute measures (default 400; section 2 prints
 #               the number of matching launches per time step, to choose it)
 #   NCU_COUNT   kernel launches measured by Nsight Compute (default 150)
@@ -51,6 +53,7 @@ NCU_STEPS=${NCU_STEPS:-3}
 NCU_SKIP=${NCU_SKIP:-400}
 NCU_COUNT=${NCU_COUNT:-150}
 NCU_SET=${NCU_SET:-}
+if [ "${TIMERS_ONLY:-0}" = 1 ]; then NSTEP_NSYS=0; NCU_STEPS=0; fi
 KERNELS=${KERNELS:-'_gpu|fft|process_kernel|kernel_wrapper|transpose|pack'}
 T=$HICHAN/tools
 

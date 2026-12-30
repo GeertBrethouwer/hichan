@@ -438,7 +438,10 @@ comment, items that are not given keep their defaults, and per-scalar items are 
   * Profiling on Arrhenius: `sbatch -A <project> -N <nodes> $HOME/hichan/examples/arrhenius_profile.sh` from a
     run directory runs the timers without profiler, Nsight Systems and Nsight Compute on rank 0 with a few
     steps of its `input.nml` (no output files; nothing in the run directory is changed) and writes
-    `profile_<jobid>/profile_summary.txt`. Settings at the top of the script.
+    `profile_<jobid>/profile_summary.txt`. Settings at the top of the script. With `TIMERS_ONLY=1` only the
+    timers run (a few minutes), e.g. to compare settings given in `EXTRA`:
+    `export EXTRA="parallel:transpose_prec='single' parallel:fft_2d=.true."` and then
+    `sbatch -A <project> -N <nodes> -t 00:15:00 --export=ALL,TIMERS_ONLY=1 .../arrhenius_profile.sh`.
 
 ## 2D slices for MATLAB
 
