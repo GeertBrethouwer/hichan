@@ -383,7 +383,12 @@ contains
     atune%autotune_transpose_backend = (cudecomp_t_backend == 0)
     atune%disable_nccl_backends    = .not.cudecomp_enable_nccl
     atune%disable_nvshmem_backends = .not.cudecomp_enable_nvshmem
-    atune%transpose_op_weights(:) = [1.,1.,1.,1.]
+    ! the autotuner times only grid B (order X-to-Y, Y-to-Z, Z-to-Y, Y-to-X). HiCHAN uses its Y<->Z
+    ! transposes, but its X<->Y transposes are those of grid A, which carry the 3/2-padded z data (mz
+    ! instead of nz): weight grid B's X<->Y trials by mz/nz so that they stand in for them. With weights
+    ! 1 the autotuner sees the slabs 1 x P and P x 1 as equally fast and picks either, but P x 1 sends
+    ! 1.5 times more data (on 3 GH200 nodes: 4.15 instead of 3.0 s per step)
+    atune%transpose_op_weights(:) = [real(mz,8)/nz,1._8,1._8,real(mz,8)/nz]
     if(cudecomp_t_backend == 0) conf%transpose_comm_backend = CUDECOMP_TRANSPOSE_COMM_MPI_A2A
     istat = cudecompGridDescCreate(ch,gd_b,conf,atune)
     if(istat /= CUDECOMP_RESULT_SUCCESS) call abort_run('cudecompGridDescCreate failed (grid B)')

@@ -121,6 +121,9 @@ take 8 bytes more per grid point, for all orders (`nbw` = 5).
   MPI_Alltoallv on a one-rank communicator by `'mpi'`.
   - `pdims = 1, P` communicates only the z-FFT ↔ wall-normal transposes. These carry the non-dealiased data
     (nz instead of 3nz/2), so they move ⅓ less data than `pdims = P, 1`. It needs P ≤ min(nz, ny).
+    Set it explicitly (`pdims = 1, P`): cuDecomp's grid autotuner times only grid B. Its X↔Y trials are
+    weighted by mz/nz to stand in for grid A, but the trials are noisy. On 3 GH200 nodes (2560 × 385 × 1920,
+    12 ranks) the autotuner picked 12 × 1 in one of three runs: 4.15 instead of 3.0 s per step.
   - `pdims = P, 1` needs P ≤ nx/2.
   - Diez Sanhueza et al. (CPC 2025) find slabs the fastest choice up to the GPU counts at which they still fit,
     and 2D grids with few partitions in one direction (e.g. 2 × 512) the best beyond that. Measure on your case:
